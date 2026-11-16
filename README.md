@@ -309,9 +309,14 @@ with the automated check that defends each claim, is in [PRIVACY.md](PRIVACY.md)
 python3 tests/test_all.py
 ```
 
-81 checks, grouped by the promise each one defends: the hook stays quiet, stays
-bounded, retains no text, and does not damage the settings file it was asked to
-edit. Run them on every platform your colleagues use before calling a change done — nothing runs them for you.
+81 checks, grouped by the promise each one defends: the hook stays quiet,
+stays bounded, retains no text, and does not damage the settings file it was
+asked to edit.
+
+Nothing runs them for you, so run them on every platform your colleagues use
+before calling a change done. Failures found exactly that way: `resource` does
+not exist on Windows, Windows consoles cannot encode non-ASCII by default, and
+POSIX file-mode bits mean nothing there.
 
 ## Layout
 
