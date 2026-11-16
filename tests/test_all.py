@@ -409,9 +409,9 @@ def test_real_bundle_is_clean(home):
     check("report has no script tag", "<script" not in page.lower())
     check("report fetches nothing", "http://" not in page and "https://" not in page)
     check("report declares its language", 'lang="en"' in page)
-    # The whole Arabic/Persian block, written as an escape so this file stays
-    # pure ASCII and the check reads as a range rather than one stray glyph.
-    arabic_block = any("؀" <= ch <= "ۿ" for ch in page)
+    # Compared by code point, so this file stays pure ASCII and the check
+    # reads as a range rather than depending on a literal glyph.
+    arabic_block = any(0x0600 <= ord(ch) <= 0x06FF for ch in page)
     check("report carries no stale right-to-left markup",
           "rtl" not in page and not arabic_block)
 
