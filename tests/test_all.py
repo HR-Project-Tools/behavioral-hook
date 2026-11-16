@@ -106,14 +106,27 @@ def test_stays_fast(home):
                               "old_string": "a\nb", "new_string": "a\nb\nc"},
                "tool_response": {"success": True}}
     run_hook(payload, home)                              # warm the cache
-    hook_ms, base_ms = [], []
-    for _ in range(15):
-        hook_ms.append(run_hook(payload, home)[1])
+
+    # Each hook run is paired with a bare-interpreter run taken immediately
+    # after it, and the two are subtracted *within* the pair.
+    #
+    # Taking the median of the differences, rather than the difference of two
+    # medians, matters on a shared runner: the two measurements drift together
+    # as the host gets busy, and subtracting within a pair cancels that drift
+    # instead of adding the noise of both. Measured the old way, a runner
+    # whose process creation was simply slow that minute reported 27ms of
+    # "hook cost" for a hook whose own module takes 0.66ms to import.
+    pairs = []
+    for _ in range(25):
+        hook_run = run_hook(payload, home)[1]
         started = time.perf_counter()
         subprocess.run([sys.executable, "-I", "-S", "-c", "pass"], timeout=30)
-        base_ms.append((time.perf_counter() - started) * 1000)
-    hook_ms.sort()
-    net = hook_ms[len(hook_ms) // 2] - sorted(base_ms)[len(base_ms) // 2]
+        base_run = (time.perf_counter() - started) * 1000
+        pairs.append((hook_run, hook_run - base_run))
+
+    deltas = sorted(d for _h, d in pairs)
+    hook_ms = sorted(h for h, _d in pairs)
+    net = deltas[len(deltas) // 2]
     p90 = hook_ms[int(len(hook_ms) * 0.9)]
     worst = max(hook_ms)
 
@@ -123,7 +136,7 @@ def test_stays_fast(home):
     # Creating a process on Windows costs far more than fork/exec, hence the
     # separate figure there.
     #
-    # `worst` is the single slowest of fifteen samples on hardware shared with
+    # `worst` is the single slowest of twenty-five samples on hardware shared
     # other jobs, so its tail belongs to the runner as much as to the hook.
     # Asserting a tight bound on it only produces flakes. The ceiling here is
     # loose enough to survive a contended VM and still far below the 2340ms

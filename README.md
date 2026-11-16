@@ -78,6 +78,11 @@ Hook installed
   Status: ./wbt status     Remove: ./uninstall.sh
 ```
 
+In practice Claude Code re-reads its settings while running, so recording
+usually begins straight away, even in a session that was already open. Codex
+and Cursor have not been observed, so the message stays cautious: treat "from
+the next session" as the promise and anything earlier as a bonus.
+
 To register with one tool only:
 
 ```sh
@@ -98,8 +103,12 @@ of one metric (the permission approval rate).
 
 ### 4. Start a new session
 
-Open a new session in your coding tool. Recording begins from that moment;
-sessions already open are not covered.
+Open a new session in your coding tool.
+
+Claude Code was observed picking the hook up immediately in a session that was
+already open, because it re-reads its settings while running. Opening a new
+session is still the reliable way to be sure, and is required if `./wbt
+status` shows no data after you have worked for a while.
 
 ### 5. Work normally
 
