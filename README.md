@@ -34,7 +34,7 @@ Put this folder anywhere you like. After installing, do not move it — the
 registration records an absolute path.
 
 ```sh
-git clone https://github.com/mehrn79/ai-coding-behavioral-hook.git
+git clone https://github.com/HR-Project-Tools/behavioral-hook.git
 cd hr-behavioral-hook
 ```
 
