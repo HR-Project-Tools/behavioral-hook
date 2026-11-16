@@ -27,7 +27,8 @@ def _bundle_name(raw):
     allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
     if not set(cleaned) <= allowed:
         raise ValueError(
-            "The name may contain only letters, digits, - and _.")
+            "The name may contain only English letters (a-z), digits, - and _. "
+            "Persian letters are not accepted, e.g. use ali-rezaei.")
     return "Hook_" + cleaned
 
 
