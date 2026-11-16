@@ -11,7 +11,7 @@ usage: ./wbt status
 test: python3 tests/test_all.py
 collects_data: true
 data_leaves_machine: false
-repo: https://github.com/mehrn79/hr-behavioral-hook
+repo: https://github.com/mehrn79/ai-coding-behavioral-hook
 tags: [hook, telemetry, claude-code]
 ---
 
