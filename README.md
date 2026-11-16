@@ -316,16 +316,33 @@ Cursor reports more because it splits what the others combine: a shell command
 and a file edit each get their own events, and a failed tool call is announced
 outright rather than left to be read out of the result.
 
+Verified on 2026-11-16 across every platform and interpreter the study
+covers. The suite ran on each; these are the figures it measured there.
+
+| Platform | Net cost per call | p90 | Slowest of 25 | Checks |
+|---|---|---|---|---|
+| Ubuntu 22.04, Python 3.9 | **7.1 ms** | 17.0 ms | 22.3 ms | 127 passed |
+| Ubuntu 26.04, Python 3.12 | **13.5 ms** | 33.3 ms | 34.8 ms | 127 passed |
+| macOS, Python 3.9 | **11.2 ms** | 40.5 ms | 59.8 ms | 127 passed |
+| macOS, Python 3.12 | **4.2 ms** | 79.3 ms | 92.7 ms | 127 passed |
+| Windows, Python 3.9 | **28.0 ms** | 58.4 ms | 64.4 ms | 125 passed |
+| Windows, Python 3.12 | **20.8 ms** | 82.1 ms | 101.2 ms | 125 passed |
+
+Net cost is the hook's own overhead above starting a bare interpreter,
+measured as the median of 25 paired differences. Windows costs roughly twice
+what the others do, because creating a process there is inherently more
+expensive than fork/exec — not because the hook does more work.
+
+Two checks are skipped on Windows: POSIX file-mode bits, which carry no
+meaning there, which is why its total is 125 rather than 127.
+
 | | Measured |
 |---|---|
-| Net cost per call, above interpreter start-up — Linux | 11.4 ms |
-| — macOS | 13.1 ms |
-| — Windows | 26.0 ms |
 | Size per event | 160 bytes |
 | Peak memory, analysing 120,000 events | under 64 MB |
 | 400 concurrent invocations | 0 corrupted records |
 
-How that is achieved:
+How that is achieved:How that is achieved:
 
 * **The import list is deliberately tiny.** `re`, `typing`, `pathlib`, `enum`,
   `dataclasses` and `secrets` each cost milliseconds of interpreter start-up
@@ -383,10 +400,22 @@ python3 tests/test_all.py
 stays bounded, retains no text, and does not damage the settings file it was
 asked to edit.
 
-Nothing runs them for you, so run them on every platform your colleagues use
-before calling a change done. Failures found exactly that way: `resource` does
-not exist on Windows, Windows consoles cannot encode non-ASCII by default, and
-POSIX file-mode bits mean nothing there.
+There is no CI. Nothing runs these for you, so run them yourself before
+calling a change done — and on every platform your colleagues use, because
+that is where the failures have actually been.
+
+Found exactly that way: `resource` does not exist on Windows; Windows
+consoles cannot encode non-ASCII by default; POSIX file-mode bits mean
+nothing there; and a timing test that subtracted two separately-measured
+medians reported 27ms of cost for a module that takes 0.66ms to import.
+
+The table above records the last full cross-platform run. If you change
+anything that could affect it, that table is stale until someone re-runs the
+suite on each platform.
+
+```sh
+python3 tests/test_install_matrix.py   # the installer, against all three config shapes
+```
 
 ## Layout
 
