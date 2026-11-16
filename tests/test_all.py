@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Checks that must hold before this goes on anyone's machine.
+
+Grouped by the promise each one defends: the hook stays quiet, it stays
+bounded, it never retains text, and it never breaks the settings file it was
+asked to edit.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import hook  # noqa: E402
+from lib import ingest, install as installer, metrics, report, review  # noqa: E402
+
+# Windows consoles default to cp1252, which cannot encode Persian; without
+# this, printing a single heading raises UnicodeEncodeError and takes the
+# command with it.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+PASS, FAIL = [], []
+
+
+def check(name, condition, detail=""):
+    (PASS if condition else FAIL).append(name)
+    print("  [%s] %s%s" % ("PASS" if condition else "FAIL", name,
+                           "" if condition else "  <- " + str(detail)))
+
+
+def run_hook(payload, home, python=None):
+    """Invoke the hook exactly as Claude Code would."""
+    env = dict(os.environ, DEVHOOK_HOME=home)
+    started = time.perf_counter()
+    proc = subprocess.run(
+        [python or sys.executable, "-I", "-S", os.path.join(ROOT, "hook.py")],
+        input=json.dumps(payload).encode("utf-8"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=30)
+    return proc, (time.perf_counter() - started) * 1000
+
+
+def events_of(home):
+    out = []
+    directory = os.path.join(home, "events")
+    for name in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+        with open(os.path.join(directory, name), encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    out.append(json.loads(line))
+    return out
+
+
+# ── the hook never becomes the user's problem ────────────────────────────────
+
+
+def test_never_fails(home):
+    print("\nThe hook never becomes the developer's problem")
+    hostile = [
+        {},                                        # empty object
+        {"hook_event_name": "PostToolUse"},        # no session, no tool
+        {"hook_event_name": "Nonexistent"},        # unknown event
+        {"hook_event_name": "PreToolUse", "tool_input": "not-a-dict"},
+        {"hook_event_name": "PostToolUse", "tool_name": None,
+         "tool_input": {"file_path": None, "command": 12345}},
+        {"hook_event_name": "SessionStart", "cwd": "/nonexistent/\x00bad"},
+        {"hook_event_name": "PostToolUse", "tool_input": {"command": "x" * 50000}},
+        {"hook_event_name": "SessionStart", "source": "<script>alert(1)</script>"},
+    ]
+    for payload in hostile:
+        proc, _ = run_hook(payload, home)
+        if proc.returncode != 0 or proc.stderr:
+            check("hostile payload handled", False,
+                  "rc=%s err=%s" % (proc.returncode, proc.stderr[:200]))
+            return
+    check("eight malformed payloads all exit 0 silently", True)
+
+    for raw in (b"", b"not json at all", b"[]", b"null", b'{"a":'):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", os.path.join(ROOT, "hook.py")],
+            input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(os.environ, DEVHOOK_HOME=home), timeout=30)
+        if proc.returncode != 0 or proc.stderr:
+            check("malformed stdin handled", False, raw[:40])
+            return
+    check("malformed stdin exits 0 silently", True)
+
+
+def test_stays_fast(home):
+    print("\nThe hook stays inside its time budget")
+    payload = {"hook_event_name": "PostToolUse", "session_id": "s1",
+               "tool_name": "Edit",
+               "tool_input": {"file_path": "/p/src/a.py",
+                              "old_string": "a\nb", "new_string": "a\nb\nc"},
+               "tool_response": {"success": True}}
+    run_hook(payload, home)                              # warm the cache
+    hook_ms, base_ms = [], []
+    for _ in range(15):
+        hook_ms.append(run_hook(payload, home)[1])
+        started = time.perf_counter()
+        subprocess.run([sys.executable, "-I", "-S", "-c", "pass"], timeout=30)
+        base_ms.append((time.perf_counter() - started) * 1000)
+    hook_ms.sort()
+    net = hook_ms[len(hook_ms) // 2] - sorted(base_ms)[len(base_ms) // 2]
+    p90 = hook_ms[int(len(hook_ms) * 0.9)]
+    worst = max(hook_ms)
+
+    # Two budgets, because two different things are being asked.
+    #
+    # `net` and `p90` describe the hook's own cost, so they stay tight.
+    # Creating a process on Windows costs far more than fork/exec, hence the
+    # separate figure there.
+    #
+    # `worst` is the single slowest of fifteen samples on hardware shared with
+    # other jobs, so its tail belongs to the runner as much as to the hook.
+    # Asserting a tight bound on it only produces flakes. The ceiling here is
+    # loose enough to survive a contended VM and still far below the 2340ms
+    # the previous implementation reached, which is the regression that
+    # matters.
+    if os.name == "nt":
+        net_budget, p90_budget, ceiling = 60, 250, 1500
+    else:
+        net_budget, p90_budget, ceiling = 25, 120, 800
+
+    check("net cost over bare interpreter below %dms (measured %.1fms)"
+          % (net_budget, net), net < net_budget, "%.1fms" % net)
+    check("p90 below %dms (measured %.1fms)" % (p90_budget, p90),
+          p90 < p90_budget, "%.1fms" % p90)
+    check("no pathological tail — slowest below %dms (measured %.1fms)"
+          % (ceiling, worst), worst < ceiling, "%.1fms" % worst)
+
+
+def test_halts_when_slow(home):
+    print("\nThe hook stands down after repeated overruns")
+    state = os.path.join(home, "state")
+    os.makedirs(state, exist_ok=True)
+    today = time.strftime("%Y-%m-%d")
+    slow_today = os.path.join(state, "slow-" + today)
+    with open(slow_today, "wb") as fh:
+        fh.write(b"." * (hook.SLOW_BUDGET - 1))
+    halt = os.path.join(state, "halt")
+
+    payload = {"hook_event_name": "Stop", "session_id": "s1"}
+    before = len(events_of(home))
+    # Force one more overrun by invoking the budget check directly.
+    env = dict(os.environ, DEVHOOK_HOME=home)
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c",
+         "import sys;sys.path.insert(0,%r);import hook;hook._too_slow(10_000)" % ROOT],
+        env=env, timeout=30)
+    check("halt marker written at budget", os.path.exists(halt))
+    check("halt is scoped to today, not forever",
+          open(halt).read().strip() == today, open(halt).read()[:40])
+
+    run_hook(payload, home)
+    check("no further records once halted", len(events_of(home)) == before)
+
+    # A halt declared yesterday must not silence the hook today.
+    with open(halt, "w") as fh:
+        fh.write("1999-01-01")
+    run_hook(payload, home)
+    check("yesterday's halt does not carry over", len(events_of(home)) > before)
+
+    os.remove(halt)
+    os.remove(slow_today)
+
+
+def test_bounded_output(home):
+    print("\nOutput is bounded")
+    big = {"hook_event_name": "PostToolUse", "session_id": "s1",
+           "tool_name": "Write",
+           "tool_input": {"file_path": "/p/" + "x" * 4000 + ".py",
+                          "content": "line\n" * 60000,
+                          "command": "y" * 80000}}
+    run_hook(big, home)
+    sizes = []
+    for record in events_of(home):
+        sizes.append(len(json.dumps(record, separators=(",", ":"))))
+    check("every record within the record ceiling",
+          all(s <= hook.MAX_RECORD_BYTES for s in sizes), max(sizes or [0]))
+    check("line counts are capped, not unbounded",
+          all((r.get("add") or 0) <= 100000 for r in events_of(home)))
+
+
+# ── nothing reversible is retained ───────────────────────────────────────────
+
+
+def test_no_text_retained(home):
+    print("\nNo raw text is retained")
+    secret_path = "/Users/someone/Projects/acme-secret/billing_keys.py"
+    secret_cmd = "git push --force origin main  # token=ABCDEF123456"
+    secret_prompt = "please refactor the billing module, password is hunter2"
+    payloads = [
+        {"hook_event_name": "UserPromptSubmit", "session_id": "s9",
+         "prompt": secret_prompt},
+        {"hook_event_name": "PostToolUse", "session_id": "s9",
+         "tool_name": "Edit",
+         "tool_input": {"file_path": secret_path,
+                        "old_string": "API_KEY='live_123'",
+                        "new_string": "API_KEY=os.environ['K']"},
+         "tool_response": {"success": True}},
+        {"hook_event_name": "PostToolUse", "session_id": "s9",
+         "tool_name": "Bash", "tool_input": {"command": secret_cmd},
+         "tool_response": {"success": True}},
+    ]
+    for payload in payloads:
+        run_hook(payload, home)
+
+    blob = json.dumps(events_of(home), ensure_ascii=False)
+    for needle, label in (
+            (secret_path, "full path"), ("billing_keys", "file name"),
+            ("acme-secret", "project name"), ("API_KEY", "file content"),
+            ("live_123", "secret value"), ("hunter2", "prompt text"),
+            ("ABCDEF123456", "token in command"),
+            ("refactor the billing", "prompt wording"),
+            ("origin main", "command arguments")):
+        check("no %s in the store" % label, needle not in blob)
+
+    prompts = [r for r in events_of(home) if r.get("e") == "up"]
+    check("prompt records carry no measurement of the text",
+          all(set(r) <= {"v", "t", "e", "s"} for r in prompts), prompts[:1])
+
+
+def test_identifiers_are_keyed(home):
+    print("\nIdentifiers are built with a secret salt")
+    first = hook.token("/p/a.py")
+    hook._salt_cache = None
+    second = hook.token("/p/a.py")
+    check("same salt gives a stable identifier", first == second)
+
+    other = tempfile.mkdtemp()
+    try:
+        hook._salt_cache = None
+        saved_root, saved_salt = hook.ROOT, hook.SALT_FILE
+        hook.ROOT, hook.SALT_FILE = other, os.path.join(other, "salt")
+        different = hook.token("/p/a.py")
+        hook.ROOT, hook.SALT_FILE = saved_root, saved_salt
+        hook._salt_cache = None
+        check("a different salt gives a different identifier", first != different)
+    finally:
+        shutil.rmtree(other, ignore_errors=True)
+
+    if os.name == "nt":
+        # Windows does not use POSIX mode bits; the equivalent protection comes
+        # from ACL inheritance on the user profile, which this suite cannot
+        # assert. PRIVACY.md says so rather than implying a guarantee we have
+        # not checked.
+        print("  [skip] owner-only permissions (POSIX mode bits, not Windows)")
+    else:
+        mode = os.stat(os.path.join(home, "salt")).st_mode & 0o777
+        check("salt file is owner-only", mode == 0o600, oct(mode))
+        events_mode = os.stat(os.path.join(home, "events")).st_mode & 0o777
+        check("event directory is owner-only", events_mode == 0o700,
+              oct(events_mode))
+
+
+def test_classification():
+    print("\nClassification is correct")
+    cases = [
+        ("/p/src/app.py", "code"), ("/p/tests/test_app.py", "test"),
+        ("/p/package.json", "build"), ("/p/README.md", "docs"),
+        ("/p/config.yaml", "config"), ("/p/data.csv", "data"),
+    ]
+    for path, expected in cases:
+        got = hook.classify_path(path).get("role")
+        check("role of %s is %s" % (path.rsplit("/", 1)[-1], expected),
+              got == expected, got)
+
+    for command, kind, risky in [
+            ("git status", "vcs", False),
+            ("pytest -q tests/", "test", False),
+            ("npm test", "test", False),
+            ("cargo check", "test", False),
+            ("ruff check .", "lint", False),
+            ("rm -rf build/", "fs", True),
+            ("git push --force", "vcs", True),
+            ("FOO=bar python3 run.py", "run", False),
+            ("/usr/local/bin/node x.js", "run", False)]:
+        got = hook.classify_command(command)
+        check("%-26s -> %s%s" % (command, kind, " (risky)" if risky else ""),
+              got["cmd"] == kind and got["risky"] == risky, got)
+
+
+# ── analysis stays bounded and tolerant ──────────────────────────────────────
+
+
+def test_damage_tolerated(home):
+    print("\nAnalysis tolerates damaged data")
+    directory = os.path.join(home, "events")
+    path = os.path.join(directory, "events-1999-01-01.jsonl")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"v":1,"t":1,"e":"stop","s":"a"}\n')
+        fh.write('{"v":1,"t":2,"e":"stop"\n')          # truncated mid-write
+        fh.write("\x00\x01 binary garbage\n")
+        fh.write("[]\n")                                 # valid JSON, wrong shape
+        fh.write('{"v":1,"t":3,"e":"stop","s":"a"}\n')
+    records, damage = ingest.read_all(directory)
+    count = sum(1 for _ in records)
+    check("good records still read", count >= 2, count)
+    check("damaged lines counted, not raised", damage["damaged"] == 3, damage)
+    os.remove(path)
+
+
+def test_tally_bounded():
+    print("\nAccumulators are bounded")
+    tally = ingest.Tally(limit=50)
+    for i in range(10_000):
+        tally.add("key-%d" % i)
+    check("distinct keys never exceed the limit", len(tally) <= 51, len(tally))
+    check("overflow is counted, not lost", tally.overflow > 0, tally.overflow)
+    check("total is preserved", sum(tally.values()) == 10_000,
+          sum(tally.values()))
+
+
+def test_analysis_memory(home):
+    """Prove the analysis is bounded, on every platform.
+
+    This measured RSS through `resource`, which does not exist on Windows —
+    so the suite did not merely skip the check there, it crashed before
+    reaching the rest. `tracemalloc` is in the standard library everywhere and
+    measures the thing actually at issue: how much the accumulators hold, not
+    how much the interpreter happens to have mapped.
+    """
+    print("\nAnalysis stays bounded in memory at volume")
+    directory = os.path.join(home, "events")
+    path = os.path.join(directory, "events-1999-02-02.jsonl")
+    with open(path, "w", encoding="utf-8") as fh:
+        for i in range(120_000):
+            fh.write(json.dumps({
+                "v": 1, "t": 1_700_000_000_000 + i * 900, "e": "post",
+                "s": "s%d" % (i % 4000), "tool": "Edit", "grp": "write",
+                "fid": "f%06d" % (i % 50_000), "role": "code",
+                "ok": True, "add": 3, "del": 1}, separators=(",", ":")) + "\n")
+
+    code = (
+        "import sys,json,tracemalloc;sys.path.insert(0,%r);"
+        "from lib import metrics;"
+        "tracemalloc.start();"
+        "r=metrics.analyse(%r);"
+        "peak=tracemalloc.get_traced_memory()[1];"
+        "print(json.dumps({'ev':r['source']['events_read'],"
+        "'mb':round(peak/1048576.0,1)}))"
+        % (ROOT, directory))
+    started = time.perf_counter()
+    proc = subprocess.run([sys.executable, "-I", "-c", code],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=900)
+    elapsed = time.perf_counter() - started
+
+    lines = proc.stdout.decode("utf-8", "replace").strip().splitlines()
+    if proc.returncode != 0 or not lines:
+        check("analysis of 120k events completed", False,
+              proc.stderr.decode("utf-8", "replace")[-300:])
+        os.remove(path)
+        return
+    stats = json.loads(lines[-1])
+    check("120k events analysed", stats["ev"] >= 120_000, stats["ev"])
+    check("peak tracked memory under 64MB", stats["mb"] < 64,
+          "%.1fMB" % stats["mb"])
+    check("analysis under 120s", elapsed < 120, "%.1fs" % elapsed)
+    os.remove(path)
+
+
+# ── nothing escapes that should not ──────────────────────────────────────────
+
+
+def test_guard_blocks_leaks():
+    print("\nThe output guard catches leaks")
+    leaky = {"categories": [{"title": "t", "items": [
+        {"key": "a", "title": "x", "question": "q",
+         "value": {"/Users/me/secret.py": 1}},
+        {"key": "b", "title": "x", "question": "q", "value": "me@example.com"},
+        {"key": "c", "title": "x", "question": "q", "value": "https://evil.test"},
+        {"key": "d", "title": "x", "question": "q", "value": "line one\nline two"},
+        {"key": "e", "title": "x", "question": "q", "value": "z" * 500},
+    ]}]}
+    blocked, _ = review.check(leaky)
+    reasons = {r for _t, r, _s in blocked}
+    for label in ("file path", "email address", "web address",
+                  "multi-line text"):
+        check("guard blocks %s" % label, label in reasons, reasons)
+    check("guard blocks over-long strings",
+          any("long string" in r for r in reasons), reasons)
+
+
+def test_real_bundle_is_clean(home):
+    print("\nA real bundle is clean")
+    result = metrics.analyse(os.path.join(home, "events"))
+    blocked, named = review.check(result)
+    check("no blocked content in a real bundle", not blocked, blocked[:3])
+    check("six categories", len(result["categories"]) == 6)
+    check("forty metrics",
+          sum(len(c["items"]) for c in result["categories"]) == 40)
+
+    page = report.render(result, "Hook_test")
+    check("report declares a restrictive CSP",
+          "default-src 'none'" in page)
+    check("report has no script tag", "<script" not in page.lower())
+    check("report fetches nothing", "http://" not in page and "https://" not in page)
+    check("report declares its language", 'lang="en"' in page)
+    # The whole Arabic/Persian block, written as an escape so this file stays
+    # pure ASCII and the check reads as a range rather than one stray glyph.
+    arabic_block = any("؀" <= ch <= "ۿ" for ch in page)
+    check("report carries no stale right-to-left markup",
+          "rtl" not in page and not arabic_block)
+
+
+def test_determinism(home):
+    print("\nOutput is deterministic")
+    directory = os.path.join(home, "events")
+    first = json.dumps(metrics.analyse(directory), sort_keys=True, ensure_ascii=False)
+    second = json.dumps(metrics.analyse(directory), sort_keys=True, ensure_ascii=False)
+    check("same input gives byte-identical output", first == second)
+
+
+# ── the settings file survives ───────────────────────────────────────────────
+
+
+def _commands_in(settings):
+    """Every hook command registered in a settings mapping.
+
+    Counting occurrences in `json.dumps(settings)` was wrong on Windows: a
+    path like `D:\\a\\repo\\hook.py` is escaped to `D:\\\\a\\\\repo\\\\hook.py`
+    once serialised, so matching the raw path found nothing and the check
+    failed on a correct install. Walking the structure asks the question
+    directly and gives the same answer on every platform.
+    """
+    found = []
+    for groups in (settings.get("hooks") or {}).values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for entry in group.get("hooks") or []:
+                if isinstance(entry, dict) and entry.get("command"):
+                    found.append(str(entry["command"]))
+    return found
+
+
+def test_settings_safety():
+    print("\nThe developer's settings file survives")
+    work = tempfile.mkdtemp()
+    try:
+        path = os.path.join(work, "settings.json")
+        original = {
+            "model": "opus",
+            "env": {"KEY": "value"},
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/opt/other/tool.sh"}]}]},
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(original, fh)
+
+        installer.install(settings_path=path)
+        installer.install(settings_path=path)           # twice on purpose
+        data = json.load(open(path, encoding="utf-8"))
+        commands = _commands_in(data)
+        ours = [c for c in commands if installer.HOOK_FILE in c]
+        check("installing twice registers each event once", len(ours) == 9,
+              len(ours))
+        check("unrelated settings preserved", data.get("model") == "opus")
+        check("another tool's hook preserved",
+              any("/opt/other/tool.sh" in c for c in commands), commands)
+
+        result = installer.uninstall(settings_path=path)
+        data = json.load(open(path, encoding="utf-8"))
+        commands = _commands_in(data)
+        check("uninstall removes exactly our entries", result["removed"] == 9,
+              result["removed"])
+        check("ours all gone",
+              not any(installer.HOOK_FILE in c for c in commands), commands)
+        check("another tool's hook still there",
+              any("/opt/other/tool.sh" in c for c in commands), commands)
+        check("backups were written",
+              any(n.startswith("settings.json.backup-") for n in os.listdir(work)))
+
+        broken = os.path.join(work, "broken.json")
+        with open(broken, "w", encoding="utf-8") as fh:
+            fh.write("{ this is not json")
+        before = open(broken, encoding="utf-8").read()
+        outcome = installer.install(settings_path=broken)
+        check("unparsable settings refused, not overwritten",
+              not outcome["ok"] and open(broken, encoding="utf-8").read() == before)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_no_network_or_exec():
+    """Read the syntax tree, not the prose.
+
+    A comment that promises "no subprocess" must not be mistaken for a use of
+    one, so this walks imports and call names rather than grepping text.
+    """
+    print("\nThere is no network code or dynamic execution")
+    import ast
+
+    banned_modules = {"socket", "urllib", "http", "requests", "subprocess",
+                      "pickle", "ftplib", "smtplib", "telnetlib", "asyncio",
+                      "multiprocessing", "ctypes", "marshal", "shelve"}
+    banned_calls = {"eval", "exec", "compile", "__import__", "system",
+                    "popen", "spawn", "fork", "execv", "execve"}
+
+    for name in ("hook.py", "run.py", "setup.py", "lib/metrics.py",
+                 "lib/ingest.py", "lib/report.py", "lib/review.py",
+                 "lib/cli.py", "lib/install.py", "lib/config.py"):
+        tree = ast.parse(open(os.path.join(ROOT, name), encoding="utf-8").read())
+        hits = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                hits += [a.name for a in node.names
+                         if a.name.split(".")[0] in banned_modules]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in banned_modules:
+                    hits.append(node.module)
+            elif isinstance(node, ast.Call):
+                target = node.func
+                label = (target.id if isinstance(target, ast.Name)
+                         else target.attr if isinstance(target, ast.Attribute)
+                         else None)
+                if label in banned_calls:
+                    hits.append(label + "()")
+        check("%s has no network or dynamic execution" % name, not hits, hits)
+
+
+def main():
+    home = tempfile.mkdtemp(prefix="devhook-test-")
+    try:
+        print("Hook verification suite")
+        test_never_fails(home)
+        test_stays_fast(home)
+        test_bounded_output(home)
+        test_no_text_retained(home)
+        test_identifiers_are_keyed(home)
+        test_classification()
+        test_damage_tolerated(home)
+        test_tally_bounded()
+        test_analysis_memory(home)
+        test_guard_blocks_leaks()
+        test_real_bundle_is_clean(home)
+        test_determinism(home)
+        test_halts_when_slow(home)
+        test_settings_safety()
+        test_no_network_or_exec()
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+    print("\n%d passed, %d failed" % (len(PASS), len(FAIL)))
+    if FAIL:
+        for name in FAIL:
+            print("  FAILED:", name)
+        return 1
+    print("All checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

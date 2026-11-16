@@ -1,0 +1,329 @@
+# Behavioural telemetry hook
+
+A hook is a short program that a coding tool calls by itself, at the moment
+each event happens, handing it the details of that event. This hook installs on
+a developer's own machine, records **how the work was done**, processes
+everything locally, and produces a report made entirely of numbers.
+
+It exists because the history a coding tool leaves behind keeps the **result**
+of the work — which file changed, which command ran — while the work itself
+happens in a moment that the history does not preserve. How long the developer
+paused over an output. What they answered when asked for permission. Whether a
+test ran *before* moving on, or afterwards. The hook is called in that moment,
+so it can see those things.
+
+---
+
+## Requirements
+
+| | |
+|---|---|
+| Operating system | macOS, Linux or Windows |
+| Software | Python 3.9 or newer |
+| External packages | none — nothing is installed |
+| Network access | not required; the hook has no network code at all |
+| Administrator rights | not required |
+
+---
+
+## Step by step
+
+### 1. Get the package onto your machine
+
+Put this folder anywhere you like. After installing, do not move it — the
+registration records an absolute path.
+
+```sh
+git clone https://github.com/mehrn79/hr-behavioral-hook.git
+cd hr-behavioral-hook
+```
+
+### 2. Check your Python
+
+```sh
+python3 --version        # must be 3.9 or newer
+```
+
+### 3. Install
+
+```sh
+./install.sh             # macOS and Linux
+.\install.ps1            # Windows PowerShell
+```
+
+This takes a second or two. It backs up `~/.claude/settings.json` with a
+timestamp before changing anything, and registers the hook for nine events.
+Hooks belonging to other tools are left exactly as they were.
+
+```
+Hook installed
+────────────────────────────────────────────
+  Events registered   9
+  Settings file       /Users/you/.claude/settings.json
+  Backup              /Users/you/.claude/settings.json.backup-20261116-094132
+
+  Recording starts with your next session. Sessions already
+  open are not covered.
+
+  Status: ./wbt status     Remove: ./uninstall.sh
+```
+
+If the hook noticeably slows your machine, reinstall with `--light`. That drops
+the single highest-frequency event, halving the per-tool-call cost at the price
+of one metric (the permission approval rate).
+
+```sh
+./install.sh --light
+```
+
+### 4. Start a new session
+
+Open a new session in your coding tool. Recording begins from that moment;
+sessions already open are not covered.
+
+### 5. Work normally
+
+Nothing is required of you. There is no command to run, no prompt to answer,
+and no perceptible change in speed.
+
+| Elapsed | What becomes available |
+|---|---|
+| Immediately | Recording starts |
+| End of day 1 | Overall activity figures |
+| Day 2 | Review and verification patterns |
+| Day 3 | Permission decision behaviour |
+| **End of week 1** | **Every metric has enough data — you are done** |
+
+Check in whenever you like:
+
+```sh
+./wbt status
+```
+
+```
+Hook status
+────────────────────────────────────────
+  Data directory       /Users/you/.devhook
+  Recording            active
+  Stored data          41.5 KB
+  Slow runs today      0 (budget 40)
+```
+
+### 6. Produce your report
+
+At the end of the period, generate the bundle under your own name:
+
+```sh
+./wbt report --name yourname
+```
+
+```
+Report written
+────────────────────────────────────────
+   /Users/you/.devhook/out/Hook_yourname.html
+   /Users/you/.devhook/out/Hook_yourname.json
+
+  Names from your environment that appear in the output:
+    model_mix      claude-opus-5
+    tool_calls     Bash
+    tool_calls     Edit
+
+  Before sending: open the HTML file, then run ./wbt review.
+```
+
+The name may contain only letters, digits, `-` and `_`, and must be 2 to 40
+characters long.
+
+### 7. Review before sending
+
+Two things, in this order.
+
+**Open the HTML file** in a browser and read it. It is your report; you should
+know what it says before anyone else does.
+
+**Run the review command**, which inspects every value in the bundle and tells
+you exactly what would leave your machine:
+
+```sh
+./wbt review
+```
+
+```
+What would be sent
+────────────────────────────────────────
+  Numbers              96
+  Text labels          183
+  True/false values    42
+
+  Message text             none
+  File contents            none
+  File or project names    none (salted identifiers only)
+  Command arguments        none (category only)
+
+  OK    No raw text, file path or personal identifier found.
+
+  These names come from your environment. If any is
+  sensitive, do not send the bundle:
+     mcp_servers    internal-billing-api
+     model_mix      claude-opus-5
+```
+
+That last section matters. MCP server names are legitimate data — the study
+wants to know which extensions were in use — but they come from *your*
+environment and may name something internal. You see them here and decide.
+
+### 8. Send
+
+Send both files to the research team. Sending is manual and entirely yours:
+the hook has no network code, so it cannot transmit anything on its own.
+
+---
+
+## What the output looks like
+
+Two files, both named after you.
+
+### `Hook_yourname.json`
+
+The same results as structured data, for aggregate analysis across
+participants. Six categories, forty metrics, each carrying the question it
+answers and the number of observations behind it:
+
+```json
+{
+  "schema": 1,
+  "source": {"events_read": 4821, "damaged_lines": 0, "files": 7},
+  "span": {"days": 7, "sessions": 23},
+  "categories": [
+    {
+      "key": "timing",
+      "title": "Timing",
+      "items": [
+        {
+          "key": "pause_after_stop",
+          "title": "Pause after the tool finishes",
+          "question": "Once the tool stopped, how long did the developer wait?",
+          "value": 18.4,
+          "unit": "seconds",
+          "n": 212,
+          "thin": false
+        }
+      ]
+    }
+  ]
+}
+```
+
+### `Hook_yourname.html`
+
+The readable version of the same numbers: a self-contained page with no
+scripts and no external references, grouped into the six categories. Each
+metric shows its value, the question it answers, and how many observations
+support it. A metric with too few observations is marked rather than quietly
+presented as confident.
+
+---
+
+## The six categories
+
+| Category | Metrics | What it shows |
+|---|---|---|
+| Timing | 9 | Intervals between events — whether output was read or skipped past |
+| Decisions and real outcomes | 7 | What actually happened, not what was reported |
+| Event ordering | 4 | Where each action sits in the sequence |
+| Working environment and session cycle | 8 | Instruction files, session starts and ends, settings changes |
+| Volume and size | 8 | Scale of the work: operations, lines, file kinds |
+| Method properties | 4 | Coverage, determinism, continuity |
+
+One metric, **token and cost consumption**, is reported as *not available*: the
+coding tool does not expose it to a hook. It is listed with that reason rather
+than silently omitted.
+
+---
+
+## Effect on your machine
+
+The hook sits in the critical path of your work, so every design decision
+follows from that one fact.
+
+| | Measured |
+|---|---|
+| Net cost per call, above interpreter start-up — Linux | 11.4 ms |
+| — macOS | 13.1 ms |
+| — Windows | 26.0 ms |
+| Size per event | 160 bytes |
+| Peak memory, analysing 120,000 events | under 64 MB |
+| 400 concurrent invocations | 0 corrupted records |
+
+How that is achieved:
+
+* **The import list is deliberately tiny.** `re`, `typing`, `pathlib`, `enum`,
+  `dataclasses` and `secrets` each cost milliseconds of interpreter start-up
+  and none is needed. `hook.py` imports nothing from `lib/`; the analysis side
+  imports *it* instead, so the classification tables have one definition.
+* **It runs under `-I -S`**, skipping site initialisation and making the hook
+  immune to anything installed in your site-packages.
+* **Nothing can block.** No network, no subprocess, no lock, no fsync, no
+  retry. Every path through `main` returns 0.
+* **Hard ceilings.** 2 KB per event, 8 MB per day, 1 MB read from stdin.
+* **It stands down by itself.** The hook times its own work; if it exceeds
+  250 ms more than 40 times in one day it stops for the rest of that day and
+  resumes automatically tomorrow. `./wbt status` shows this.
+
+---
+
+## Commands
+
+```sh
+./wbt status                  # is recording active, how much is stored
+./wbt analyze                 # compute every metric, print a summary
+./wbt report --name yourname  # write Hook_yourname.html and .json
+./wbt review                  # show exactly what would be sent
+./wbt resume                  # resume after a stand-down
+./wbt purge --yes             # delete every record stored locally
+```
+
+On Windows use `wbt.cmd` in place of `./wbt`.
+
+## Removing it
+
+```sh
+./uninstall.sh                # unregisters only; your data is left alone
+./wbt purge --yes             # deletes the data too
+```
+
+`uninstall.sh` removes only this installation's entries and leaves every other
+hook and setting untouched.
+
+---
+
+## Privacy
+
+Message text is never read. File and project names are read, converted to a
+keyed digest and dropped. Command arguments are never stored. The full account,
+with the automated check that defends each claim, is in [PRIVACY.md](PRIVACY.md).
+
+## Verification
+
+```sh
+python3 tests/test_all.py
+```
+
+79 checks, grouped by the promise each one defends: the hook stays quiet, stays
+bounded, retains no text, and does not damage the settings file it was asked to
+edit. They run on Linux, macOS and Windows against Python 3.9 and 3.12.
+
+## Layout
+
+```
+hook.py        the hot path — standalone, minimal imports, never blocks
+run.py         launcher for the analysis commands
+setup.py       registration and removal in settings.json
+lib/config.py  paths and ceilings
+lib/ingest.py  bounded streaming reader, tolerant of damaged lines
+lib/metrics.py six categories of metric, one pass, bounded accumulators
+lib/review.py  the output guard — catches paths, addresses and raw text
+lib/report.py  the self-contained HTML report
+lib/cli.py     the commands
+tests/         79 checks
+```

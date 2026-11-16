@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Collected telemetry belongs on the developer's machine, never in the
+# repository. The hook writes to ~/.devhook by default; these patterns catch
+# anyone who redirects it here.
+.devhook/
+events/*.jsonl
+Hook_*.html
+Hook_*.json
+salt
+halt
+slow-*
+
+.DS_Store
+.idea/
+.vscode/
+*.swp

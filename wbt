@@ -1,0 +1,18 @@
+#!/bin/sh
+# Entry point for the analysis commands. The hook itself is never run this way.
+#
+# `-I` isolates the interpreter: no user site-packages, no PYTHONPATH and no
+# current-directory imports, so nothing already on the participant's machine
+# can shadow a module this tool loads. The directory is passed as an argument
+# rather than interpolated into `-c`, so a path containing a quote cannot
+# become code.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PY=${DEVHOOK_PYTHON:-}
+if [ -z "$PY" ]; then
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then PY=$candidate; break; fi
+  done
+fi
+[ -n "$PY" ] || { echo "Python 3.9 or newer was not found." >&2; exit 1; }
+exec "$PY" -I "$HERE/run.py" "$@"
