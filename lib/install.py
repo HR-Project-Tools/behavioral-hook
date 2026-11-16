@@ -23,30 +23,63 @@ import time
 HOOK_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hook.py")
 
-SETTINGS = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+HOME = os.path.expanduser("~")
 
-# Every event the report promises to cover.
-EVENTS = (
-    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
-    "Notification", "PreCompact", "Stop", "SubagentStop", "SessionEnd",
-)
+SETTINGS = os.path.join(HOME, ".claude", "settings.json")
 
-# `--light` drops the single highest-frequency event, halving the per-tool-call
-# cost at the price of one metric (the permission approval rate).
-LIGHT_SKIP = ("PreToolUse",)
+# Each tool keeps its hook configuration in its own place, in its own shape.
+#
+#   claude  ~/.claude/settings.json   {"hooks": {Event: [{matcher, hooks:[]}]}}
+#   codex   ~/.codex/hooks.json       {"hooks": {Event: [{matcher, hooks:[]}]}}
+#   cursor  ~/.cursor/hooks.json      {"version": 1, "hooks": {event: [{...}]}}
+#
+# Claude Code and Codex share a shape; Cursor uses a flat list per event and
+# requires a version field.
+TARGETS = {
+    "claude": os.path.join(HOME, ".claude", "settings.json"),
+    "codex": os.path.join(HOME, ".codex", "hooks.json"),
+    "cursor": os.path.join(HOME, ".cursor", "hooks.json"),
+}
+
+# Every event each tool offers that the report promises to cover.
+EVENTS = {
+    "claude": ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+               "Notification", "PreCompact", "Stop", "SubagentStop",
+               "SessionEnd"),
+    "codex": ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+              "PermissionRequest", "PreCompact", "Stop", "SubagentStop",
+              "SessionEnd", "Interrupt"),
+    "cursor": ("sessionStart", "beforeSubmitPrompt", "preToolUse",
+               "postToolUse", "postToolUseFailure", "beforeShellExecution",
+               "afterShellExecution", "afterFileEdit", "preCompact", "stop",
+               "subagentStop", "sessionEnd"),
+}
+
+# `--light` drops the highest-frequency event of each tool, halving the
+# per-tool-call cost at the price of one metric (the permission approval rate).
+LIGHT_SKIP = {
+    "claude": ("PreToolUse",),
+    "codex": ("PreToolUse",),
+    "cursor": ("preToolUse", "beforeShellExecution"),
+}
 
 TIMEOUT_S = 5
 
 
-def command(python=None):
-    """The exact command line registered for every event.
+def command(source, python=None):
+    """The exact command line registered for every event of one tool.
+
+    The tool names itself through `--source`, rather than the hook guessing
+    from the payload: Claude Code and Codex share most field names, so a guess
+    would sometimes be wrong, and a record filed under the wrong tool is worse
+    than no record because it would be compared against the wrong peers.
 
     `-I` isolates the interpreter and `-S` skips site initialisation; together
     they remove roughly a third of the start-up cost and make the hook immune
     to anything installed in the participant's site-packages.
     """
     interpreter = python or sys.executable or "python3"
-    return '"%s" -I -S "%s"' % (interpreter, HOOK_FILE)
+    return '"%s" -I -S "%s" --source=%s' % (interpreter, HOOK_FILE, source)
 
 
 def _load(path):
@@ -96,7 +129,14 @@ def _strip(hooks):
                 continue
             inner = group.get("hooks")
             if not isinstance(inner, list):
-                kept_groups.append(group)
+                # Cursor lists hook definitions directly under the event, with
+                # no group wrapper. Handling only the nested shape made this
+                # function silently skip every Cursor entry: installing twice
+                # registered the hook twice, and uninstalling removed nothing.
+                if _ours(group):
+                    removed += 1
+                else:
+                    kept_groups.append(group)
                 continue
             kept = [h for h in inner if not _ours(h)]
             removed += len(inner) - len(kept)
@@ -110,50 +150,110 @@ def _strip(hooks):
     return removed
 
 
-def install(light=False, python=None, settings_path=None):
-    path = settings_path or SETTINGS
+def _entry(source, light, python):
+    """One tool's hook entries, in that tool's own shape."""
+    line = command(source, python)
+    chosen = [e for e in EVENTS[source]
+              if not (light and e in LIGHT_SKIP[source])]
+    hooks = {}
+    for event in chosen:
+        if source == "cursor":
+            # Cursor takes a flat list of hook definitions per event.
+            hooks[event] = [{"command": line, "timeout": TIMEOUT_S}]
+        else:
+            hooks[event] = [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": line,
+                           "timeout": TIMEOUT_S}],
+            }]
+    return hooks, chosen
+
+
+def install_one(source, light=False, python=None, path=None):
+    """Register the hook with one tool. Never touches another tool's config."""
+    path = path or TARGETS[source]
     try:
         data, existed = _load(path)
     except ValueError as exc:
-        return {"ok": False,
+        return {"ok": False, "source": source, "path": path,
                 "error": "settings file could not be parsed and was left "
                          "untouched: %s" % exc}
     if not isinstance(data, dict):
-        return {"ok": False, "error": "unexpected structure in the settings file."}
+        return {"ok": False, "source": source, "path": path,
+                "error": "unexpected structure in the settings file."}
 
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
-        return {"ok": False, "error": "unexpected `hooks` section in the settings."}
+        return {"ok": False, "source": source, "path": path,
+                "error": "unexpected `hooks` section in the settings."}
 
     _strip(hooks)                      # idempotent: never register twice
-    line = command(python)
-    chosen = [e for e in EVENTS if not (light and e in LIGHT_SKIP)]
-    for event in chosen:
-        hooks.setdefault(event, []).append({
-            "matcher": "*",
-            "hooks": [{"type": "command", "command": line,
-                       "timeout": TIMEOUT_S}],
-        })
+    new_hooks, chosen = _entry(source, light, python)
+    for event, entries in new_hooks.items():
+        hooks.setdefault(event, []).extend(entries)
+
+    if source == "cursor":
+        # Cursor requires a version field and rejects the file without it.
+        data.setdefault("version", 1)
 
     backup = _save(path, data)
-    return {"ok": True, "events": chosen, "backup": backup, "command": line,
+    return {"ok": True, "source": source, "events": chosen, "backup": backup,
             "existed": existed, "path": path}
 
 
-def uninstall(settings_path=None):
-    path = settings_path or SETTINGS
+def uninstall_one(source, path=None):
+    """Remove only this installation's entries from one tool's config."""
+    path = path or TARGETS[source]
     try:
         data, existed = _load(path)
     except ValueError as exc:
-        return {"ok": False, "error": "settings file could not be parsed: %s" % exc}
+        return {"ok": False, "source": source, "path": path,
+                "error": "settings file could not be parsed: %s" % exc}
     if not existed:
-        return {"ok": True, "removed": 0, "backup": None, "path": path}
+        return {"ok": True, "source": source, "removed": 0, "backup": None,
+                "path": path, "absent": True}
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        return {"ok": True, "removed": 0, "backup": None, "path": path}
+        return {"ok": True, "source": source, "removed": 0, "backup": None,
+                "path": path}
 
     removed = _strip(hooks)
     if not hooks:
         data.pop("hooks", None)
     backup = _save(path, data) if removed else None
-    return {"ok": True, "removed": removed, "backup": backup, "path": path}
+    return {"ok": True, "source": source, "removed": removed, "backup": backup,
+            "path": path}
+
+
+def detect():
+    """Which of the three tools look installed on this machine.
+
+    Presence of the tool's own directory is the signal. A participant who uses
+    only one of them should not be asked about the other two, and a tool
+    installed later is picked up by running the installer again.
+    """
+    found = []
+    for source, path in TARGETS.items():
+        if os.path.isdir(os.path.dirname(path)):
+            found.append(source)
+    return found
+
+
+def install(light=False, python=None, sources=None, settings_path=None):
+    """Register with every detected tool, or with the ones named."""
+    if settings_path is not None:
+        # Single-target form, kept for tests and for an explicit path.
+        return install_one(sources[0] if sources else "claude", light, python,
+                           settings_path)
+    chosen = sources or detect() or ["claude"]
+    return {"ok": True, "results": [install_one(s, light, python)
+                                    for s in chosen]}
+
+
+def uninstall(sources=None, settings_path=None):
+    """Remove the hook from every tool it was registered with."""
+    if settings_path is not None:
+        return uninstall_one(sources[0] if sources else "claude",
+                             settings_path)
+    chosen = sources or list(TARGETS)
+    return {"ok": True, "results": [uninstall_one(s) for s in chosen]}

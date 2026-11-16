@@ -5,6 +5,11 @@ each event happens, handing it the details of that event. This hook installs on
 a developer's own machine, records **how the work was done**, processes
 everything locally, and produces a report made entirely of numbers.
 
+It works with **Claude Code, Codex CLI and Cursor**. Each has its own hook
+system, its own event names and its own payload fields; the hook speaks all
+three and normalises them into one record, so a developer who uses two tools
+produces one comparable dataset.
+
 It exists because the history a coding tool leaves behind keeps the **result**
 of the work — which file changed, which command ran — while the work itself
 happens in a moment that the history does not preserve. How long the developer
@@ -19,6 +24,7 @@ so it can see those things.
 | | |
 |---|---|
 | Operating system | macOS, Linux or Windows |
+| Coding tool | Claude Code, Codex CLI or Cursor 1.7+ (any, or several) |
 | Software | Python 3.9 or newer |
 | External packages | none — nothing is installed |
 | Network access | not required; the hook has no network code at all |
@@ -51,22 +57,36 @@ python3 --version        # must be 3.9 or newer
 .\install.ps1            # Windows PowerShell
 ```
 
-This takes a second or two. It backs up `~/.claude/settings.json` with a
-timestamp before changing anything, and registers the hook for nine events.
-Hooks belonging to other tools are left exactly as they were.
+It detects which of the three tools you have and registers with each of them.
+Every config file is backed up with a timestamp before anything changes, and
+hooks belonging to other tools are left exactly as they were.
 
 ```
 Hook installed
-────────────────────────────────────────────
-  Events registered   9
-  Settings file       /Users/you/.claude/settings.json
-  Backup              /Users/you/.claude/settings.json.backup-20261116-094132
+----------------------------------------------------
+  Claude Code  9 events  ->  /Users/you/.claude/settings.json
+               backup: /Users/you/.claude/settings.json.backup-20261116-094132
+  Cursor       12 events ->  /Users/you/.cursor/hooks.json
+               backup: /Users/you/.cursor/hooks.json.backup-20261116-094132
 
-  Recording starts with your next session. Sessions already
-  open are not covered.
+  Not found on this machine, so skipped: Codex CLI
+  Install one later and run this again to pick it up.
+
+  Recording starts with your next session in each tool. Sessions
+  already open are not covered.
 
   Status: ./wbt status     Remove: ./uninstall.sh
 ```
+
+To register with one tool only:
+
+```sh
+./install.sh --tool=cursor
+```
+
+**Codex asks you to trust the hook.** On its next start it will say hooks need
+review. Run `/hooks`, approve it, and recording begins. Until you do, Codex
+records nothing — this is Codex's own safety check, not a fault.
 
 If the hook noticeably slows your machine, reinstall with `--light`. That drops
 the single highest-frequency event, halving the per-tool-call cost at the price
@@ -245,6 +265,18 @@ than silently omitted.
 
 The hook sits in the critical path of your work, so every design decision
 follows from that one fact.
+
+Where each tool keeps its configuration:
+
+| Tool | Config file | Events registered |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | 9 |
+| Codex CLI | `~/.codex/hooks.json` | 10 |
+| Cursor | `~/.cursor/hooks.json` | 12 |
+
+Cursor reports more because it splits what the others combine: a shell command
+and a file edit each get their own events, and a failed tool call is announced
+outright rather than left to be read out of the result.
 
 | | Measured |
 |---|---|

@@ -3,7 +3,7 @@ name: behavioral-hook
 title: Behavioural telemetry hook
 owner: mehrn79
 status: stable
-summary: Records how a developer works with AI coding tools, in the moment, entirely on their own machine.
+summary: Records how a developer works with Claude Code, Codex and Cursor, in the moment, entirely on their own machine.
 language: python
 runtime: python >= 3.9
 install: ./install.sh
@@ -12,7 +12,7 @@ test: python3 tests/test_all.py
 collects_data: true
 data_leaves_machine: false
 repo: https://github.com/HR-Project-Tools/behavioral-hook
-tags: [hook, telemetry, claude-code]
+tags: [hook, telemetry, claude-code, codex, cursor]
 ---
 
 # Behavioural telemetry hook
@@ -30,8 +30,10 @@ collects 40 items across six categories and does all processing locally.
 
 ## How it works
 
-The coding tool calls this program at nine points in its cycle, handing it the
-event on standard input. The program turns that into numeric and categorical
+Each of the three coding tools calls this program at its own lifecycle
+points, handing it the event on standard input. The event names and field
+names differ between them; the hook speaks all three and normalises them into
+one record, so a developer using two tools produces one comparable dataset. The program turns that into numeric and categorical
 values and appends them to a local file. Analysis is a separate step that runs
 only when the developer asks for it.
 
@@ -52,5 +54,7 @@ the day if it exceeds its time budget more than 40 times.
 * **It cannot see outside the tool.** Browser code review and manual edits are
   out of scope.
 * **It does not judge final code quality.**
+* **Codex must be told to trust it.** Until the participant approves it
+  under `/hooks`, Codex records nothing. This is Codex's own safety check.
 * **It has no token or cost figures** — the coding tool does not expose them
   to a hook, and the report says so explicitly.

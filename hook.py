@@ -52,8 +52,14 @@ SLOW_BUDGET = 40               # that many slow invocations in ONE DAY and the
                                # hook stands down for the rest of that day
 
 # ── event vocabulary ─────────────────────────────────────────────────────────
+#
+# Three tools, three vocabularies, one record. Claude Code and Codex happen to
+# share most field names; Cursor renames them and splits some events further.
+# Each tool's map is kept separate rather than merged, because a merged map
+# would silently accept an event name from the wrong tool and record it as
+# though it had the meaning it has elsewhere.
 
-EVENT_CODES = {
+CLAUDE_EVENTS = {
     "SessionStart": "ss",
     "UserPromptSubmit": "up",
     "PreToolUse": "pre",
@@ -64,6 +70,66 @@ EVENT_CODES = {
     "SubagentStop": "sub",
     "SessionEnd": "se",
 }
+
+CODEX_EVENTS = {
+    "SessionStart": "ss",
+    "UserPromptSubmit": "up",
+    "PreToolUse": "pre",
+    "PostToolUse": "post",
+    "PermissionRequest": "note",   # explicit, where Claude Code must be inferred
+    "PreCompact": "pc",
+    "PostCompact": "pcd",
+    "Stop": "stop",
+    "SubagentStart": "substart",
+    "SubagentStop": "sub",
+    "SessionEnd": "se",
+    "Interrupt": "int",            # explicit, where Claude Code must be inferred
+}
+
+CURSOR_EVENTS = {
+    "sessionStart": "ss",
+    "beforeSubmitPrompt": "up",
+    "preToolUse": "pre",
+    "postToolUse": "post",
+    "postToolUseFailure": "fail",
+    "beforeShellExecution": "shpre",
+    "afterShellExecution": "shpost",
+    "beforeReadFile": "read",
+    "afterFileEdit": "edit",
+    "beforeMCPExecution": "pre",
+    "afterMCPExecution": "post",
+    "preCompact": "pc",
+    "stop": "stop",
+    "subagentStart": "substart",
+    "subagentStop": "sub",
+    "sessionEnd": "se",
+}
+
+EVENTS_BY_SOURCE = {
+    "claude": CLAUDE_EVENTS,
+    "codex": CODEX_EVENTS,
+    "cursor": CURSOR_EVENTS,
+}
+
+# Fields that carry someone's words, someone's output or someone's identity.
+# These are never read at all, and a check asserts that none of these names
+# appears anywhere in this file outside this tuple.
+#
+# This is a stricter promise than "not stored". Fields like `old_string`,
+# `new_string` and `content` ARE read, but only ever to count lines, and only
+# the count survives the function that reads them. Those are not listed here,
+# because listing them would make this tuple mean two different things.
+NEVER_READ = (
+    "prompt",                  # Claude Code / Codex / Cursor prompt text
+    "last_assistant_message",  # Codex Stop and SubagentStop
+    "output",                  # Cursor afterShellExecution command output
+    "tool_output",             # Cursor postToolUse payload body
+    "error_message",           # Cursor postToolUseFailure detail
+    "user_email",              # Cursor sends this on every single event
+    "transcript_path",
+    "agent_transcript_path",
+    "attachments",
+)
 
 TOOL_GROUPS = {
     "Read": "explore", "Glob": "explore", "Grep": "explore",
@@ -301,27 +367,64 @@ def _instructions(cwd):
     return found or None
 
 
-def _settings_mtime():
-    """When the participant last changed their own tool settings."""
-    for candidate in (os.path.join(os.path.expanduser("~"), ".claude",
-                                   "settings.json"),):
-        try:
-            return int(os.stat(candidate).st_mtime)
-        except OSError:
-            continue
-    return None
+# Where each tool keeps the settings a participant might change mid-study.
+SETTINGS_FILES = {
+    "claude": (".claude", "settings.json"),
+    "codex": (".codex", "config.toml"),
+    "cursor": (".cursor", "hooks.json"),
+}
+
+
+def _settings_mtime(source):
+    """When the participant last changed this tool's own settings."""
+    parts = SETTINGS_FILES.get(source)
+    if not parts:
+        return None
+    try:
+        return int(os.stat(os.path.join(
+            os.path.expanduser("~"), *parts)).st_mtime)
+    except OSError:
+        return None
 
 
 # ── per-event records ────────────────────────────────────────────────────────
 
 
-def build_record(event, payload):
-    """Turn one hook payload into the compact record we keep.
+def _session_of(payload):
+    """Claude Code and Codex call it session_id; Cursor calls it conversation."""
+    return payload.get("session_id") or payload.get("conversation_id")
+
+
+def _project_of(payload):
+    """Claude Code and Codex send cwd; Cursor sends a list of workspace roots."""
+    cwd = payload.get("cwd")
+    if cwd:
+        return cwd
+    roots = payload.get("workspace_roots")
+    if isinstance(roots, list) and roots:
+        first = roots[0]
+        return first if isinstance(first, str) else None
+    return None
+
+
+def _result_of(payload):
+    """Claude Code and Codex send tool_response; Cursor sends a status instead.
+
+    Cursor's `tool_output` is the body of what the tool produced and is listed
+    in NEVER_READ, so success is taken from the event itself: a dedicated
+    `postToolUseFailure` event exists, which is a cleaner signal than parsing
+    output ever is.
+    """
+    return payload.get("tool_response")
+
+
+def build_record(event, payload, source):
+    """Turn one hook payload from one tool into the compact record we keep.
 
     Returns None for events we do not subscribe to, so an unexpected event
     costs a dictionary lookup rather than a write.
     """
-    code = EVENT_CODES.get(event)
+    code = EVENTS_BY_SOURCE.get(source, CLAUDE_EVENTS).get(event)
     if code is None:
         return None
 
@@ -329,56 +432,93 @@ def build_record(event, payload):
         "v": SCHEMA,
         "t": int(time.time() * 1000),
         "e": code,
-        "s": token(payload.get("session_id"), 8),
+        "s": token(_session_of(payload), 8),
+        "src": source,
     }
 
     if code == "ss":
-        rec["src"] = _short(payload.get("source"), 16)
+        rec["start"] = _short(payload.get("source"), 16)
         rec["mode"] = _short(payload.get("permission_mode"), 16)
         rec["model"] = _short(payload.get("model"), 32)
-        rec["proj"] = token(payload.get("cwd"), 8)
-        rec["instr"] = _instructions(payload.get("cwd"))
-        rec["cfg"] = _settings_mtime()
+        project = _project_of(payload)
+        rec["proj"] = token(project, 8)
+        rec["instr"] = _instructions(project)
+        rec["cfg"] = _settings_mtime(source)
 
     elif code == "up":
         # Deliberately empty. The participant's words are not read, not
         # measured and not stored; the timestamp alone carries the signal
-        # this event exists for.
+        # this event exists for. Codex and Cursor both put the text in
+        # `prompt`, which is in NEVER_READ.
         pass
 
-    elif code in ("pre", "post"):
-        tool = _short(payload.get("tool_name"), 48) or "?"
+    elif code in ("pre", "post", "fail", "shpre", "shpost", "read", "edit"):
+        tool = _short(payload.get("tool_name"), 48)
+        if tool is None:
+            # Cursor's shell and file events carry no tool name, because the
+            # event name already says which tool it was.
+            tool = {"shpre": "Bash", "shpost": "Bash",
+                    "read": "Read", "edit": "Edit"}.get(code, "?")
         rec["tool"] = tool
         rec["grp"] = TOOL_GROUPS.get(tool, "mcp" if tool.startswith("mcp__")
                                      else "other")
+
         tool_input = payload.get("tool_input")
-        if isinstance(tool_input, dict):
-            path = tool_input.get("file_path") or tool_input.get("notebook_path")
-            if path:
-                rec.update(classify_path(path))
-            command = tool_input.get("command")
-            if command:
-                rec.update(classify_command(command))
-            if tool_input.get("subagent_type"):
-                rec["sub"] = _short(tool_input.get("subagent_type"), 32)
+        if not isinstance(tool_input, dict):
+            tool_input = {}
+        path = (tool_input.get("file_path") or tool_input.get("notebook_path")
+                or payload.get("file_path"))
+        if path:
+            rec.update(classify_path(path))
+        command = tool_input.get("command") or payload.get("command")
+        if command:
+            rec.update(classify_command(command))
+        subagent = tool_input.get("subagent_type") or payload.get("agent_type")
+        if subagent:
+            rec["sub"] = _short(subagent, 32)
+
         if code == "post":
-            rec["ok"] = _succeeded(payload.get("tool_response"))
-            if isinstance(tool_input, dict):
-                added, removed = _diff_size(tool, tool_input)
-                if added or removed:
-                    rec["add"], rec["del"] = added, removed
+            rec["ok"] = _succeeded(_result_of(payload))
+            added, removed = _diff_size(tool, tool_input)
+            if added or removed:
+                rec["add"], rec["del"] = added, removed
+        elif code == "fail":
+            # Cursor says so outright instead of making us read the output.
+            rec["ok"] = False
+            rec["why"] = _short(payload.get("failure_type"), 24)
+        elif code == "edit":
+            # Cursor puts the edit list at the top level of afterFileEdit,
+            # not inside tool_input the way the preToolUse events do.
+            edits = tool_input
+            if not edits.get("edits") and isinstance(payload.get("edits"), list):
+                edits = {"edits": payload["edits"]}
+            added, removed = _diff_size("MultiEdit", edits)
+            if added or removed:
+                rec["add"], rec["del"] = added, removed
+        elif code == "shpost":
+            duration = payload.get("duration")
+            if isinstance(duration, (int, float)):
+                rec["ms"] = int(min(duration, 86_400_000))
 
     elif code == "note":
-        rec["kind"] = _notification_kind(payload.get("message"))
+        # Claude Code describes the wait in prose; Codex raises a dedicated
+        # PermissionRequest, which needs no interpretation at all.
+        if source == "codex":
+            rec["kind"] = "permission"
+        else:
+            rec["kind"] = _notification_kind(payload.get("message"))
 
-    elif code == "pc":
+    elif code in ("pc", "pcd"):
         rec["trig"] = _short(payload.get("trigger"), 16)
 
     elif code == "stop":
         rec["again"] = bool(payload.get("stop_hook_active"))
+        status = _short(payload.get("status"), 16)
+        if status:
+            rec["status"] = status          # Cursor: completed / aborted / error
 
     elif code == "se":
-        rec["why"] = _short(payload.get("reason"), 24)
+        rec["why"] = _short(payload.get("reason") or payload.get("status"), 24)
 
     return rec
 
@@ -508,19 +648,37 @@ def _too_slow(elapsed_ms):
         pass
 
 
-def main():
+def _source_from(argv):
+    """Which tool invoked us.
+
+    Passed explicitly at install time rather than guessed from the payload.
+    Codex and Claude Code share most field names, so any guess would
+    occasionally be wrong, and a record attributed to the wrong tool is worse
+    than no record: it would be compared against the wrong peers.
+    """
+    for arg in argv:
+        if arg.startswith("--source="):
+            value = arg.split("=", 1)[1].strip().lower()
+            if value in EVENTS_BY_SOURCE:
+                return value
+    return "claude"
+
+
+def main(argv=None):
     """Always returns 0. A hook that fails must not become the user's problem."""
     started = time.perf_counter()
     try:
         if _halted():
             return 0
+        source = _source_from(argv if argv is not None else sys.argv[1:])
         raw = sys.stdin.buffer.read(MAX_STDIN_BYTES)
         if not raw:
             return 0
         payload = json.loads(raw.decode("utf-8", "replace"))
         if not isinstance(payload, dict):
             return 0
-        record = build_record(payload.get("hook_event_name") or "", payload)
+        record = build_record(payload.get("hook_event_name") or "", payload,
+                              source)
         if record is not None:
             _emit(record)
     except Exception:

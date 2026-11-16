@@ -39,12 +39,13 @@ def check(name, condition, detail=""):
                            "" if condition else "  <- " + str(detail)))
 
 
-def run_hook(payload, home, python=None):
-    """Invoke the hook exactly as Claude Code would."""
+def run_hook(payload, home, python=None, source="claude"):
+    """Invoke the hook exactly as the named tool would."""
     env = dict(os.environ, DEVHOOK_HOME=home)
     started = time.perf_counter()
     proc = subprocess.run(
-        [python or sys.executable, "-I", "-S", os.path.join(ROOT, "hook.py")],
+        [python or sys.executable, "-I", "-S", os.path.join(ROOT, "hook.py"),
+         "--source=" + source],
         input=json.dumps(payload).encode("utf-8"),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=30)
     return proc, (time.perf_counter() - started) * 1000
@@ -229,7 +230,8 @@ def test_no_text_retained(home):
 
     prompts = [r for r in events_of(home) if r.get("e") == "up"]
     check("prompt records carry no measurement of the text",
-          all(set(r) <= {"v", "t", "e", "s"} for r in prompts), prompts[:1])
+          all(set(r) <= {"v", "t", "e", "s", "src"} for r in prompts),
+          prompts[:1])
 
 
 def test_identifiers_are_keyed(home):
@@ -532,6 +534,147 @@ def test_nothing_untranslated():
           not offenders, offenders[:5])
 
 
+def test_three_tools(home):
+    """Every tool's own vocabulary lands as the same record."""
+    print("\nAll three tools normalise to one record")
+
+    cases = [
+        ("claude", {"hook_event_name": "PostToolUse", "session_id": "c1",
+                    "cwd": "/p", "tool_name": "Edit",
+                    "tool_input": {"file_path": "/p/src/a.py",
+                                   "old_string": "x\ny",
+                                   "new_string": "x\ny\nz"},
+                    "tool_response": {"success": True}}, "post"),
+        ("codex", {"hook_event_name": "PostToolUse", "session_id": "x1",
+                   "cwd": "/p", "tool_name": "shell",
+                   "tool_input": {"command": "pytest -q"},
+                   "tool_response": {"exit_code": 0}, "turn_id": "t1"}, "post"),
+        ("codex", {"hook_event_name": "PermissionRequest", "session_id": "x1",
+                   "cwd": "/p", "tool_name": "shell",
+                   "tool_input": {"command": "rm -rf build"}}, "note"),
+        ("codex", {"hook_event_name": "Interrupt", "session_id": "x1",
+                   "cwd": "/p", "turn_id": "t1"}, "int"),
+        ("cursor", {"hook_event_name": "afterFileEdit",
+                    "conversation_id": "u1", "workspace_roots": ["/p"],
+                    "file_path": "/p/src/b.ts",
+                    "edits": [{"old_string": "a", "new_string": "a\nb"}]},
+         "edit"),
+        ("cursor", {"hook_event_name": "afterShellExecution",
+                    "conversation_id": "u1", "command": "git status",
+                    "duration": 120}, "shpost"),
+        ("cursor", {"hook_event_name": "postToolUseFailure",
+                    "conversation_id": "u1", "tool_name": "Edit",
+                    "failure_type": "timeout"}, "fail"),
+    ]
+    for source, payload, expected in cases:
+        record = hook.build_record(payload["hook_event_name"], payload, source)
+        ok = record is not None and record["e"] == expected
+        check("%-6s %-22s -> %s" % (source, payload["hook_event_name"],
+                                    expected),
+              ok, record)
+        if ok:
+            check("  %s record names its source" % source,
+                  record.get("src") == source, record.get("src"))
+
+    # An event name from the wrong tool must not be silently accepted.
+    check("a Cursor event name is rejected under claude",
+          hook.build_record("afterFileEdit", {}, "claude") is None)
+    check("a Claude event name is rejected under cursor",
+          hook.build_record("Notification", {}, "cursor") is None)
+
+
+def test_no_text_from_any_tool(home):
+    """Each tool hands over something the others do not. None is kept."""
+    print("\nNo tool's private fields are retained")
+    secrets = {
+        "codex_reply": "ASSISTANT REPLY TEXT",
+        "cursor_email": "someone@corporate.example",
+        "cursor_output": "COMMAND OUTPUT BODY",
+        "cursor_error": "ERROR MESSAGE BODY",
+        "prompt_text": "my password is hunter2",
+    }
+    payloads = [
+        ("codex", {"hook_event_name": "Stop", "session_id": "s1",
+                   "cwd": "/p",
+                   "last_assistant_message": secrets["codex_reply"],
+                   "transcript_path": "/p/.codex/t.jsonl"}),
+        ("codex", {"hook_event_name": "UserPromptSubmit", "session_id": "s1",
+                   "cwd": "/p", "prompt": secrets["prompt_text"]}),
+        ("cursor", {"hook_event_name": "afterShellExecution",
+                    "conversation_id": "s2", "command": "ls",
+                    "output": secrets["cursor_output"],
+                    "user_email": secrets["cursor_email"]}),
+        ("cursor", {"hook_event_name": "postToolUseFailure",
+                    "conversation_id": "s2", "tool_name": "Edit",
+                    "failure_type": "timeout",
+                    "error_message": secrets["cursor_error"],
+                    "user_email": secrets["cursor_email"]}),
+        ("cursor", {"hook_event_name": "beforeSubmitPrompt",
+                    "conversation_id": "s2", "prompt": secrets["prompt_text"],
+                    "user_email": secrets["cursor_email"]}),
+    ]
+    for source, payload in payloads:
+        run_hook(payload, home, source=source)
+
+    blob = json.dumps(events_of(home), ensure_ascii=False)
+    for label, needle in secrets.items():
+        check("no %s in the store" % label.replace("_", " "),
+              needle not in blob)
+
+    # The field names themselves must not be read anywhere in the hot path.
+    source_text = open(os.path.join(ROOT, "hook.py"), encoding="utf-8").read()
+    listed = source_text[source_text.index("NEVER_READ = ("):]
+    listed = listed[:listed.index(")")]
+    body = source_text.replace(listed, "")
+    for name in hook.NEVER_READ:
+        check("hook.py never reads `%s`" % name,
+              '"%s"' % name not in body, name)
+
+
+def test_installs_into_three_configs():
+    """Each tool's config has its own shape, and only ours is touched."""
+    print("\nThe installer handles all three config formats")
+    work = tempfile.mkdtemp()
+    try:
+        for source in ("claude", "codex", "cursor"):
+            path = os.path.join(work, source + ".json")
+            theirs = "/opt/someone-else/tool.sh"
+            if source == "cursor":
+                before = {"version": 1, "keepMe": 1,
+                          "hooks": {"afterFileEdit": [{"command": theirs}]}}
+            else:
+                before = {"keepMe": 1, "hooks": {"PreToolUse": [
+                    {"matcher": "x",
+                     "hooks": [{"type": "command", "command": theirs}]}]}}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(before, fh)
+
+            installer.install_one(source, path=path)
+            result = installer.install_one(source, path=path)   # twice
+            data = json.load(open(path, encoding="utf-8"))
+            blob = json.dumps(data)
+            marker = "--source=" + source
+            check("%-6s registers each event exactly once" % source,
+                  blob.count(marker) == len(result["events"]),
+                  "%d vs %d" % (blob.count(marker), len(result["events"])))
+            check("%-6s keeps another tool's hook" % source, theirs in blob)
+            check("%-6s keeps unrelated settings" % source,
+                  data.get("keepMe") == 1)
+            if source == "cursor":
+                check("cursor config carries its required version field",
+                      data.get("version") == 1, data.get("version"))
+
+            removed = installer.uninstall_one(source, path=path)
+            blob = json.dumps(json.load(open(path, encoding="utf-8")))
+            check("%-6s uninstall removes exactly ours" % source,
+                  removed["removed"] == len(result["events"])
+                  and blob.count(marker) == 0, removed["removed"])
+            check("%-6s uninstall leaves the other tool alone" % source,
+                  theirs in blob)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -587,6 +730,9 @@ def main():
         test_determinism(home)
         test_halts_when_slow(home)
         test_settings_safety()
+        test_three_tools(home)
+        test_no_text_from_any_tool(home)
+        test_installs_into_three_configs()
         test_no_network_or_exec()
         test_nothing_untranslated()
     finally:
