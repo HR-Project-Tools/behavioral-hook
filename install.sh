@@ -1,5 +1,9 @@
 #!/bin/sh
-# Register the hook. Pass --light to skip the highest-frequency event.
+# Register the hook with every coding tool found on this machine.
+#
+#   ./install.sh                  every tool found
+#   ./install.sh --light          skip the highest-frequency event
+#   ./install.sh --tool=cursor    one tool only
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PY=${DEVHOOK_PYTHON:-}

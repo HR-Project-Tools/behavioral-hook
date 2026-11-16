@@ -100,6 +100,12 @@ Sending is manual. You generate the file, you read it, you send it.
   data.
 * **It cannot see outside the tool.** Code review in a browser, conversations
   with colleagues and manual edits are out of scope.
+* **It cannot see cloud sessions.** Work done on claude.ai/code or in Codex
+  Work Cloud runs on someone else's machine, where your configuration is never
+  read. Those sessions leave no trace here at all.
+* **It cannot see Cursor autocomplete.** Only Agent events are registered;
+  inline completions fire far too often to record without harming your
+  machine.
 * **It does not judge the final quality of the code.** Whether generated code
   was later rewritten would require access to the organisation's repository.
 * **It has no token or cost figures.** The coding tool does not expose them to

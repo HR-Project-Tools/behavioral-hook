@@ -266,6 +266,35 @@ than silently omitted.
 The hook sits in the critical path of your work, so every design decision
 follows from that one fact.
 
+## Where it runs, and where it does not
+
+Hook configuration is per user, not per window, so the same file serves every
+surface of a given tool. That holds for all three. What differs is which
+surfaces consult it at all.
+
+| Surface | Records? | Why |
+|---|---|---|
+| Claude Code in a terminal | yes | reads `~/.claude/settings.json` |
+| Claude Code in VS Code or JetBrains | yes | same engine, same file |
+| Claude Code desktop app | yes | same engine, same file |
+| **Claude Code on claude.ai/code** | **no** | runs in a cloud container; your local config is never read |
+| Cursor (the editor) | yes | reads `~/.cursor/hooks.json` |
+| Codex CLI in a terminal | yes | reads `~/.codex/hooks.json` |
+| **Codex IDE extension** | **unverified** | see below |
+| **Codex cloud / Work Cloud** | **no** | OpenAI documents that command hooks from local configuration do not run in that mode |
+
+**The Codex IDE extension is the one genuine unknown.** Sources agree the
+extension reads the same `~/.codex` configuration as the CLI, but disagree on
+whether the hooks engine actually fires there. We have not been able to test
+it. If a participant works mainly through the Codex extension rather than the
+terminal, check `./wbt status` after a day: if the stored size has not grown,
+the hooks are not firing and that participant should use the CLI instead.
+
+**Cursor autocomplete is deliberately not recorded.** Cursor offers `Tab`
+events that fire on every inline completion — potentially hundreds a minute.
+Registering them would break the latency budget this hook is built around, so
+only Agent events are registered. Tab-driven work is therefore invisible here.
+
 Where each tool keeps its configuration:
 
 | Tool | Config file | Events registered |
