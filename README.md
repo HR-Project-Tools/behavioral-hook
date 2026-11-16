@@ -309,9 +309,9 @@ with the automated check that defends each claim, is in [PRIVACY.md](PRIVACY.md)
 python3 tests/test_all.py
 ```
 
-79 checks, grouped by the promise each one defends: the hook stays quiet, stays
+81 checks, grouped by the promise each one defends: the hook stays quiet, stays
 bounded, retains no text, and does not damage the settings file it was asked to
-edit. They run on Linux, macOS and Windows against Python 3.9 and 3.12.
+edit. Run them on every platform your colleagues use before calling a change done — nothing runs them for you.
 
 ## Layout
 
@@ -325,5 +325,5 @@ lib/metrics.py six categories of metric, one pass, bounded accumulators
 lib/review.py  the output guard — catches paths, addresses and raw text
 lib/report.py  the self-contained HTML report
 lib/cli.py     the commands
-tests/         79 checks
+tests/         81 checks
 ```

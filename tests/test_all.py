@@ -497,6 +497,41 @@ def test_settings_safety():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_nothing_untranslated():
+    """Fail if any shipped file still carries text in a non-Latin script.
+
+    This tool was translated from Persian and a leftover glyph is easy to
+    miss: one survived a whole pass by hiding inside an assertion in this very
+    file. The check looks for script *blocks* rather than for "non-ASCII",
+    because the em dashes and box-drawing rules used as section headers are
+    deliberate English typography and must not be flagged.
+    """
+    print("\nNothing left untranslated")
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import check_language
+
+    offenders = []
+    for base, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in check_language.SKIP_DIRS]
+        for name in files:
+            if not name.endswith(check_language.SUFFIXES):
+                continue
+            path = os.path.join(base, name)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for char in text:
+                script = check_language.script_of(char)
+                if script:
+                    offenders.append("%s [%s]"
+                                     % (os.path.relpath(path, ROOT), script))
+                    break
+    check("every shipped file is free of non-Latin script",
+          not offenders, offenders[:5])
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -553,6 +588,7 @@ def main():
         test_halts_when_slow(home)
         test_settings_safety()
         test_no_network_or_exec()
+        test_nothing_untranslated()
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
