@@ -688,6 +688,93 @@ def test_installs_into_three_configs():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_permission_decisions():
+    """What the person chose is read from what followed the request."""
+    print("\nPermission decisions are inferred correctly")
+    from lib.metrics import Analysis
+
+    def outcome(seq):
+        a = Analysis()
+        for t, e, extra in seq:
+            a.feed(dict({"t": t, "e": e, "s": "s1", "src": "codex"}, **extra))
+        a.finish()
+        return dict(a.approval_kind), a.permission_approved.value
+
+    bash = {"tool": "Bash", "grp": "execute"}
+    read = {"tool": "Read", "grp": "explore"}
+    ask = {"kind": "permission", "tool": "Bash"}
+    ran = dict(bash, ok=True)
+
+    cases = [
+        ("the call ran, so it was approved",
+         [(0, "pre", bash), (100, "note", ask), (3000, "post", ran),
+          (4000, "stop", {})], {"approved": 1}),
+        ("the turn ended first, so it was declined",
+         [(0, "pre", bash), (100, "note", ask), (3000, "stop", {})],
+         {"declined": 1}),
+        ("a retry that ran is not mistaken for the refused call",
+         [(0, "pre", bash), (100, "note", ask), (3000, "pre", bash),
+          (3100, "post", ran), (4000, "stop", {})], {"declined": 1}),
+        ("a Codex interruption is recorded as such",
+         [(0, "pre", bash), (100, "note", ask), (3000, "int", {})],
+         {"interrupted": 1}),
+        ("a new message ends the turn and settles the request",
+         [(0, "pre", bash), (100, "note", ask), (3000, "up", {})],
+         {"declined": 1}),
+        ("parallel calls: the request attaches to its own call",
+         [(0, "pre", read), (5, "pre", bash), (100, "note", ask),
+          (200, "post", dict(read, ok=True)), (3000, "post", ran),
+          (4000, "stop", {})], {"approved": 1}),
+        ("call ids win over order",
+         [(0, "pre", dict(bash, uid="a1")), (5, "pre", dict(bash, uid="b2")),
+          (100, "note", dict(ask, uid="a1")),
+          (200, "post", dict(ran, uid="b2")), (4000, "stop", {})],
+         {"declined": 1}),
+        ("--light mode, with no PreToolUse, still settles",
+         [(100, "note", ask), (3000, "post", ran), (4000, "stop", {})],
+         {"approved": 1}),
+        ("a request open when data ends is unresolved, not guessed",
+         [(0, "pre", bash), (100, "note", ask)], {"unresolved": 1}),
+        ("a call that needed no permission is not counted at all",
+         [(0, "pre", bash), (50, "post", ran), (4000, "stop", {})], {}),
+    ]
+    for name, seq, expected in cases:
+        got, _rate = outcome(seq)
+        check(name, got == expected, got)
+
+    _kinds, rate = outcome([(0, "pre", bash), (100, "note", ask),
+                            (3000, "stop", {})])
+    check("a refusal now moves the approval rate (was stuck at 100%)",
+          rate == 0.0, rate)
+    _kinds, rate = outcome([(0, "pre", bash), (100, "note", ask)])
+    check("unresolved requests stay out of the rate", rate is None, rate)
+
+
+def test_permission_request_is_attributable(home):
+    """The hook records enough to join a request to its call, and no more."""
+    print("\nA Codex permission request names its call")
+    payload = {"hook_event_name": "PermissionRequest", "session_id": "p1",
+               "cwd": "/p", "tool_name": "shell",
+               "tool_use_id": "call_SECRETID12345",
+               "tool_input": {"command": "rm -rf /tmp/build"}}
+    record = hook.build_record("PermissionRequest", payload, "codex")
+    check("request is recorded as a permission request",
+          record["e"] == "note" and record["kind"] == "permission", record)
+    check("request names the tool it is about", record.get("tool") == "shell",
+          record)
+    check("request carries a digest of the call id",
+          isinstance(record.get("uid"), str) and len(record["uid"]) == 8,
+          record)
+    blob = json.dumps(record)
+    check("the raw call id is not stored", "call_SECRETID12345" not in blob)
+    check("the command is not stored", "rm -rf" not in blob)
+
+    pre = hook.build_record("PreToolUse", dict(payload,
+                            hook_event_name="PreToolUse"), "codex")
+    check("the same call id gives the same digest on PreToolUse",
+          pre.get("uid") == record.get("uid"), (pre.get("uid"), record.get("uid")))
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -746,6 +833,8 @@ def main():
         test_three_tools(home)
         test_no_text_from_any_tool(home)
         test_installs_into_three_configs()
+        test_permission_decisions()
+        test_permission_request_is_attributable(home)
         test_no_network_or_exec()
         test_nothing_untranslated()
     finally:

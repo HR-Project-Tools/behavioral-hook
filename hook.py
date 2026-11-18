@@ -462,6 +462,12 @@ def build_record(event, payload, source):
         rec["tool"] = tool
         rec["grp"] = TOOL_GROUPS.get(tool, "mcp" if tool.startswith("mcp__")
                                      else "other")
+        # The tool's own id for this call, as a keyed digest. It is what lets
+        # the analysis tell which call a permission request belonged to, and
+        # so whether that call ran (approved) or never did (declined).
+        call = token(payload.get("tool_use_id"), 8)
+        if call:
+            rec["uid"] = call
 
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict):
@@ -503,8 +509,19 @@ def build_record(event, payload, source):
     elif code == "note":
         # Claude Code describes the wait in prose; Codex raises a dedicated
         # PermissionRequest, which needs no interpretation at all.
+        #
+        # Neither says what the person decided, because at this moment they
+        # have not decided yet. The decision is read later from what follows:
+        # the call this request belongs to either runs or it does not. Naming
+        # the tool here is what lets the analysis find that call.
         if source == "codex":
             rec["kind"] = "permission"
+            tool = _short(payload.get("tool_name"), 48)
+            if tool:
+                rec["tool"] = tool
+            call = token(payload.get("tool_use_id"), 8)
+            if call:
+                rec["uid"] = call
         else:
             rec["kind"] = _notification_kind(payload.get("message"))
 

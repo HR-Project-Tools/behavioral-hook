@@ -20,7 +20,7 @@ PAUSE_BUCKETS = [1, 3, 10, 30, 120]            # seconds
 class _Session:
     """What we must remember about one session to read the next event."""
 
-    __slots__ = ("start", "last", "last_stop", "pending", "note_t", "note_kind",
+    __slots__ = ("start", "last", "last_stop", "calls", "note_t", "note_kind",
                  "writes", "reads_before_write", "first_verify", "edit_open",
                  "ep_start", "ep_edit", "ep_verify", "turn_start", "mode",
                  "last_fail")
@@ -29,7 +29,7 @@ class _Session:
         self.start = t
         self.last = t
         self.last_stop = None
-        self.pending = None          # a PreToolUse awaiting its outcome
+        self.calls = []              # tool calls requested and not yet seen to run
         self.note_t = None
         self.note_kind = None
         self.writes = 0
@@ -42,6 +42,15 @@ class _Session:
         self.turn_start = None
         self.mode = None
         self.last_fail = None        # (tool, fid) of the most recent failure
+
+
+# How many unfinished tool calls one session may hold. Parallel calls are a
+# handful at most; anything beyond this is damage, and the oldest is dropped.
+MAX_OPEN_CALLS = 32
+
+# Outcomes a permission request can have, once what followed it is known.
+APPROVED, DECLINED, INTERRUPTED, UNRESOLVED = (
+    "approved", "declined", "interrupted", "unresolved")
 
 
 class Analysis:
@@ -67,6 +76,7 @@ class Analysis:
         self.tool_errors = Ratio()
         self.repeat_on_error = Ratio()
         self.interrupts = 0
+        self.interrupt_capable = False   # did any source able to report one appear
 
         # 3 - ordering
         self.verify_before_continue = Ratio()
@@ -163,19 +173,21 @@ class Analysis:
         session.mode = rec.get("mode")
 
     def _on_up(self, session, rec, t):
+        # A new message means the previous turn is over, whatever was still
+        # waiting on an answer in it.
+        self._close_turn(session, t, DECLINED)
         session.turn_start = t
         self._resolve_pause(session, t)
 
     def _on_pre(self, session, rec, t):
         self._resolve_pause(session, t)
-        # A pending request that never reached PostToolUse was refused.
-        if session.pending is not None:
-            self._settle_permission(session, approved=False)
-        session.pending = (t, rec.get("tool"), rec.get("fid"))
+        # A new request does NOT settle the previous one. Calls can run in
+        # parallel, and a refused call is often followed by another attempt
+        # in the same turn; both are decided at the end of the turn instead.
+        self._open_call(session, rec, t)
 
     def _on_post(self, session, rec, t):
-        if session.pending is not None:
-            self._settle_permission(session, approved=True)
+        self._run_call(session, rec, t)
 
         tool = rec.get("tool") or "?"
         group = rec.get("grp") or "other"
@@ -245,14 +257,37 @@ class Analysis:
     def _on_note(self, session, rec, t):
         session.note_t = t
         session.note_kind = rec.get("kind")
+        if rec.get("kind") == "permission":
+            self._ask_call(session, rec, t)
+
+    def _on_fail(self, session, rec, t):
+        # Cursor announces a failed call outright. It still ran, so whatever
+        # permission it needed had been given.
+        self._run_call(session, rec, t)
+        self.exit_ok.add(False)
+        self.tool_errors.add(True)
+
+    def _on_int(self, session, rec, t):
+        # Codex reports an interruption as an event of its own.
+        self.interrupt_capable = True
+        self.interrupts += 1
+        self._close_turn(session, t, INTERRUPTED)
 
     def _on_pc(self, session, rec, t):
         self.compact_kind.add(rec.get("trig") or "unknown")
 
     def _on_stop(self, session, rec, t):
-        session.last_stop = t
-        if rec.get("again"):
+        # `again` is stop_hook_active: a stop hook already running, which is
+        # about loop prevention and says nothing about the person. It used to
+        # be counted as an interruption here, which it is not.
+        status = rec.get("status")
+        if status is not None:
+            self.interrupt_capable = True     # Cursor reports how a turn ended
+        if status == "aborted":
             self.interrupts += 1
+        self._close_turn(session, t,
+                         INTERRUPTED if status == "aborted" else DECLINED)
+        session.last_stop = t
         if session.turn_start is not None:
             length = (t - session.turn_start) / 1000.0
             if 0 < length <= 6 * 3600:
@@ -263,6 +298,7 @@ class Analysis:
         pass
 
     def _on_se(self, session, rec, t):
+        self._close_turn(session, t, DECLINED)
         self.end_reason.add(rec.get("why") or "unknown")
         self._close_episode(session, t)
         session.ep_start, session.ep_edit, session.ep_verify = t, False, False
@@ -281,19 +317,87 @@ class Analysis:
             waited = (t - session.note_t) / 1000.0
             if 0 < waited <= config.MAX_REVIEW_PAUSE_S:
                 self.human_wait.add(waited)
-                if session.note_kind == "permission":
-                    self.permission_latency.add(waited)
             session.note_t = session.note_kind = None
 
-    def _settle_permission(self, session, approved):
-        start, tool, _fid = session.pending
-        session.pending = None
-        if session.note_kind == "permission" or session.note_t is not None:
-            self.permission_approved.add(approved)
-            self.approval_kind.add("approved" if approved else "declined")
+    # ── permission decisions ─────────────────────────────────────────────────
+    #
+    # A permission request is recorded before the person answers it, so the
+    # record cannot say what they chose. What follows can. Each requested call
+    # is held open until one of two things happens:
+    #
+    #   it runs        a PostToolUse (or Cursor's failure event) arrives for
+    #                  it, so permission was given          -> approved
+    #   the turn ends  a Stop, Interrupt, new message or session end arrives
+    #                  first, so it never ran              -> declined
+    #                                                        or interrupted
+    #
+    # Calls are matched by the tool's own call id where the tool provides
+    # one. Where it does not, a result is matched to the MOST RECENT open
+    # call of the same tool: after a refusal the agent usually tries again,
+    # and the retry is the one that runs.
+
+    def _open_call(self, session, rec, t):
+        calls = session.calls
+        if len(calls) >= MAX_OPEN_CALLS:
+            calls.pop(0)
+        calls.append({"t": t, "tool": rec.get("tool"), "uid": rec.get("uid"),
+                      "asked": None})
+
+    def _find_call(self, session, rec, want_asked=None):
+        uid, tool = rec.get("uid"), rec.get("tool")
+        calls = session.calls
+        if uid:
+            for call in calls:
+                if call["uid"] == uid:
+                    return call
+        for call in reversed(calls):
+            if want_asked is not None and (call["asked"] is not None) != want_asked:
+                continue
+            if tool is None or call["tool"] in (tool, None):
+                return call
+        return None
+
+    def _ask_call(self, session, rec, t):
+        """Attach a permission request to the call it is about."""
+        call = self._find_call(session, rec, want_asked=False)
+        if call is None:
+            # No PreToolUse was seen, as in --light mode. Hold the request on
+            # its own so that the result, if one comes, can still settle it.
+            self._open_call(session, rec, t)
+            call = session.calls[-1]
+        call["asked"] = t
+
+    def _run_call(self, session, rec, t):
+        call = self._find_call(session, rec)
+        if call is None:
+            return
+        session.calls.remove(call)
+        if call["asked"] is not None:
+            self._decide(call, APPROVED, t)
+
+    def _close_turn(self, session, t, outcome):
+        for call in session.calls:
+            if call["asked"] is not None:
+                self._decide(call, outcome, t)
+        session.calls = []
+
+    def _decide(self, call, outcome, t):
+        self.approval_kind.add(outcome)
+        if outcome != UNRESOLVED:
+            self.permission_approved.add(outcome == APPROVED)
+            # Upper bound on the decision: request to the event that settled
+            # it. When approved, that event also includes the tool's own run.
+            waited = (t - call["asked"]) / 1000.0
+            if 0 <= waited <= config.MAX_REVIEW_PAUSE_S:
+                self.permission_latency.add(waited)
 
     def finish(self):
         for session in self.sessions.values():
+            # Still open when the data ends: we genuinely do not know.
+            for call in session.calls:
+                if call["asked"] is not None:
+                    self._decide(call, UNRESOLVED, session.last)
+            session.calls = []
             self._close_episode(session, session.last)
         self.sessions.clear()
 
@@ -345,7 +449,10 @@ def categories(a):
                        a.glance),
                 _stat("permission_latency", "Permission decision latency",
                       "From the permission request to the answer, how long?",
-                      a.permission_latency, "seconds"),
+                      a.permission_latency, "seconds",
+                      "Upper bound: measured to the event that settled the "
+                      "request, which for an approval includes the tool's "
+                      "own run time."),
                 _stat("human_wait", "Tool waiting on a human",
                       "How long did the tool sit idle waiting for an answer?",
                       a.human_wait, "seconds"),
@@ -373,7 +480,11 @@ def categories(a):
             "items": [
                 _ratio("permission_approve_rate", "Permission approval rate",
                        "What share of permission requests were approved?",
-                       a.permission_approved),
+                       a.permission_approved,
+                       "Read from what followed each request: the call ran "
+                       "(approved) or the turn ended without it (declined or "
+                       "interrupted). Requests still open when recording "
+                       "stopped are excluded."),
                 _tally("approval_kind", "Permission outcomes",
                        "How are permission decisions distributed?",
                        a.approval_kind),
@@ -391,7 +502,11 @@ def categories(a):
                        "on the same target?", a.repeat_on_error),
                 _metric("user_interrupt", "Developer interruptions",
                         "How often did the developer cut the run short?",
-                        a.interrupts, "count"),
+                        a.interrupts if a.interrupt_capable else None,
+                        "count" if a.interrupt_capable else "unavailable",
+                        None, None if a.interrupt_capable else
+                        "Only Codex and Cursor report an interruption; "
+                        "Claude Code does not."),
             ],
         },
         {

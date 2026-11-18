@@ -268,6 +268,15 @@ One metric, **token and cost consumption**, is reported as *not available*: the
 coding tool does not expose it to a hook. It is listed with that reason rather
 than silently omitted.
 
+**How a permission decision is known.** A permission request is recorded the
+moment it is raised, before anyone has answered it, so the record itself
+cannot say what was chosen. The analysis reads the answer from what followed:
+if the call the request was about then ran, it was approved; if the turn
+ended without it running, it was declined, or interrupted where Codex says
+so. Requests are joined to their calls by the tool's own call id where one is
+sent (Claude Code and Codex send it), and requests still open when recording
+stopped are reported as unresolved and left out of the rate.
+
 ---
 
 ## Effect on your machine

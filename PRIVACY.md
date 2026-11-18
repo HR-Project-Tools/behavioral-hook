@@ -12,6 +12,7 @@ automated check behind it in `tests/test_all.py`.
 | File contents and code fragments | read only to count lines; only the count survives |
 | File, folder, project, branch or repository names | read, immediately converted to a digest, discarded |
 | Arguments of shell commands | only the first word is read, to categorise it |
+| The tool's id for each call | read, converted to a keyed digest, kept only to join a permission request to the call it was about |
 | Username, email address, IP address | none of them |
 
 ### What each tool hands over that the others do not
