@@ -405,7 +405,15 @@ class Analysis:
         if outcome in NOT_A_DECISION:
             return
         self.permission_approved.add(outcome == APPROVED)
-        # Request to the event that settled it, minus the tool's own run time
+        if outcome != APPROVED:
+            # No event marks the moment someone refuses. Claude Code does not
+            # even end the turn: the next thing recorded is usually the
+            # person's next message, so "request to settlement" would measure
+            # how long they took to write again, not to decide. A live test
+            # showed a 27-second "decision" this way against 5 and 7 for the
+            # approvals around it. Refusals are counted, never timed.
+            return
+        # Request to the moment the call ran, minus the tool's own run time
         # where the tool reports it. Still an upper bound: the agent's own
         # overhead between the click and the call is in there too.
         waited = (t - call["asked"] - run_ms) / 1000.0
@@ -469,11 +477,12 @@ def categories(a):
                        "What share of pauses were shorter than two seconds?",
                        a.glance),
                 _stat("permission_latency", "Permission decision latency",
-                      "From the permission request to the answer, how long?",
+                      "From the permission request to approving it, how long?",
                       a.permission_latency, "seconds",
-                      "Upper bound: measured to the event that settled the "
-                      "request, with the tool's own run time removed where "
-                      "the tool reports it."),
+                      "Approvals only, as an upper bound: measured to the "
+                      "moment the call ran, with the tool's own run time "
+                      "removed. Refusals cannot be timed, because no event "
+                      "marks the moment of refusing."),
                 _stat("human_wait", "Tool waiting on a human",
                       "How long did the tool sit idle waiting for an answer?",
                       a.human_wait, "seconds"),

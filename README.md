@@ -285,6 +285,12 @@ reaches `PostToolUseFailure` rather than `PostToolUse`, and counts as approved.
 Refusals by auto mode's classifier are recorded separately and kept out of the
 person's rate, because nobody was asked.
 
+Decision time is measured for approvals only. No event marks the moment
+someone refuses, and Claude Code does not even end the turn after a refusal,
+so the next thing recorded is usually the person's next message. Timing a
+refusal would measure how long they took to write again: a live test gave
+27 seconds for a refusal against 5 and 7 for the approvals beside it.
+
 To check this against a real session on your own machine:
 
 ```sh

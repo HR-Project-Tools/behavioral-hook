@@ -860,6 +860,18 @@ def test_claude_permission_events(home):
           and abs(a.permission_latency.mean - 1.0) < 0.01,
           a.permission_latency.mean)
 
+    a = outcome([(0, "pre", dict(bash, uid="u6")), (0, "note", ask),
+                 (5000, "post", dict(bash, uid="u6", ok=True, ms=0)),
+                 (5500, "stop", {}),
+                 (10000, "pre", dict(bash, uid="u7")), (10000, "note", ask),
+                 (37000, "up", {})])
+    check("a refusal is counted but never timed",
+          dict(a.approval_kind) == {"approved": 1, "declined": 1}
+          and a.permission_latency.n == 1
+          and abs(a.permission_latency.mean - 5.0) < 0.01,
+          (dict(a.approval_kind), a.permission_latency.n,
+           a.permission_latency.mean))
+
     a = outcome([(0, "pre", dict(bash, uid="u5")),
                  (900, "fail", dict(bash, uid="u5", ok=False, intr=True)),
                  (1000, "stop", {})])

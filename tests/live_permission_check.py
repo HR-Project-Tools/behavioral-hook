@@ -128,8 +128,8 @@ def check():
     print("  Inferred decisions : %s" % (got or "none"))
     print("  Approval rate      : %s" % ("%.0f%%" % (rate * 100) if rate is not None else "-"))
     if a.permission_latency.n:
-        print("  Decision time      : %.1fs on average (upper bound)"
-              % a.permission_latency.mean)
+        print("  Decision time      : %.1fs on average, approvals only "
+              "(upper bound)" % a.permission_latency.mean)
     print()
 
     ok = all(got.get(k, 0) == v for k, v in EXPECTED.items())
