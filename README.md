@@ -64,7 +64,7 @@ hooks belonging to other tools are left exactly as they were.
 ```
 Hook installed
 ----------------------------------------------------
-  Claude Code  9 events  ->  /Users/you/.claude/settings.json
+  Claude Code  12 events ->  /Users/you/.claude/settings.json
                backup: /Users/you/.claude/settings.json.backup-20261116-094132
   Cursor       12 events ->  /Users/you/.cursor/hooks.json
                backup: /Users/you/.cursor/hooks.json.backup-20261116-094132
@@ -277,6 +277,23 @@ so. Requests are joined to their calls by the tool's own call id where one is
 sent (Claude Code and Codex send it), and requests still open when recording
 stopped are reported as unresolved and left out of the rate.
 
+Claude Code's `PermissionRequest` event is what marks a request: it fires the
+moment the prompt appears. Its `Notification` arrives about six seconds later
+and only if nobody has answered, so relying on it would miss every quick
+decision and see only the slow ones. A call that was approved and then failed
+reaches `PostToolUseFailure` rather than `PostToolUse`, and counts as approved.
+Refusals by auto mode's classifier are recorded separately and kept out of the
+person's rate, because nobody was asked.
+
+To check this against a real session on your own machine:
+
+```sh
+python3 tests/live_permission_check.py start
+# ...in a new Claude Code session: approve one command, refuse one,
+#    and approve one that fails...
+python3 tests/live_permission_check.py check
+```
+
 ---
 
 ## Effect on your machine
@@ -317,7 +334,7 @@ Where each tool keeps its configuration:
 
 | Tool | Config file | Events registered |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` | 9 |
+| Claude Code | `~/.claude/settings.json` | 12 |
 | Codex CLI | `~/.codex/hooks.json` | 10 |
 | Cursor | `~/.cursor/hooks.json` | 12 |
 

@@ -44,6 +44,7 @@ TARGETS = {
 # Every event each tool offers that the report promises to cover.
 EVENTS = {
     "claude": ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+               "PostToolUseFailure", "PermissionRequest", "PermissionDenied",
                "Notification", "PreCompact", "Stop", "SubagentStop",
                "SessionEnd"),
     "codex": ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",

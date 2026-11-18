@@ -63,7 +63,10 @@ CLAUDE_EVENTS = {
     "SessionStart": "ss",
     "UserPromptSubmit": "up",
     "PreToolUse": "pre",
-    "PostToolUse": "post",
+    "PostToolUse": "post",          # fires only when the call SUCCEEDS
+    "PostToolUseFailure": "fail",   # ... so a failed call arrives here instead
+    "PermissionRequest": "note",    # immediate; Notification lags ~6 seconds
+    "PermissionDenied": "denied",   # auto mode's classifier refused, not a person
     "Notification": "note",
     "PreCompact": "pc",
     "Stop": "stop",
@@ -119,6 +122,12 @@ EVENTS_BY_SOURCE = {
 # `new_string` and `content` ARE read, but only ever to count lines, and only
 # the count survives the function that reads them. Those are not listed here,
 # because listing them would make this tuple mean two different things.
+#
+# Two names cannot be listed for the same reason, although their text is
+# never kept: `reason` is read on SessionEnd, where it is a closed list such as
+# "clear", and `error` is tested for truth inside a tool result. The free text
+# Claude Code puts under those names on PostToolUseFailure and PermissionDenied
+# is never touched; a check plants text there and searches the store for it.
 NEVER_READ = (
     "prompt",                  # Claude Code / Codex / Cursor prompt text
     "last_assistant_message",  # Codex Stop and SubagentStop
@@ -126,6 +135,7 @@ NEVER_READ = (
     "tool_output",             # Cursor postToolUse payload body
     "error_message",           # Cursor postToolUseFailure detail
     "user_email",              # Cursor sends this on every single event
+    "permission_suggestions",  # Claude Code PermissionRequest; repeats the command
     "transcript_path",
     "agent_transcript_path",
     "attachments",
@@ -452,7 +462,8 @@ def build_record(event, payload, source):
         # `prompt`, which is in NEVER_READ.
         pass
 
-    elif code in ("pre", "post", "fail", "shpre", "shpost", "read", "edit"):
+    elif code in ("pre", "post", "fail", "shpre", "shpost", "read", "edit",
+                  "denied"):
         tool = _short(payload.get("tool_name"), 48)
         if tool is None:
             # Cursor's shell and file events carry no tool name, because the
@@ -483,15 +494,25 @@ def build_record(event, payload, source):
         if subagent:
             rec["sub"] = _short(subagent, 32)
 
+        duration = payload.get("duration_ms")
+        if code in ("post", "fail") and isinstance(duration, (int, float)):
+            # The tool's own run time, so the analysis can take it out of how
+            # long the person took to decide.
+            rec["ms"] = int(min(max(duration, 0), 86_400_000))
+
         if code == "post":
             rec["ok"] = _succeeded(_result_of(payload))
             added, removed = _diff_size(tool, tool_input)
             if added or removed:
                 rec["add"], rec["del"] = added, removed
         elif code == "fail":
-            # Cursor says so outright instead of making us read the output.
+            # Both Claude Code and Cursor announce a failure outright, so the
+            # error text never has to be read.
             rec["ok"] = False
-            rec["why"] = _short(payload.get("failure_type"), 24)
+            if payload.get("failure_type"):
+                rec["why"] = _short(payload.get("failure_type"), 24)
+            if "is_interrupt" in payload:
+                rec["intr"] = bool(payload.get("is_interrupt"))
         elif code == "edit":
             # Cursor puts the edit list at the top level of afterFileEdit,
             # not inside tool_input the way the preToolUse events do.
@@ -514,7 +535,7 @@ def build_record(event, payload, source):
         # have not decided yet. The decision is read later from what follows:
         # the call this request belongs to either runs or it does not. Naming
         # the tool here is what lets the analysis find that call.
-        if source == "codex":
+        if event == "PermissionRequest":
             rec["kind"] = "permission"
             tool = _short(payload.get("tool_name"), 48)
             if tool:
@@ -523,7 +544,19 @@ def build_record(event, payload, source):
             if call:
                 rec["uid"] = call
         else:
-            rec["kind"] = _notification_kind(payload.get("message"))
+            # Claude Code's Notification. It repeats a permission request about
+            # six seconds late, and only if nobody answered in the meantime,
+            # so it is recorded as the person being waited on ("awaiting"), never
+            # as the request itself; counting it as one would make every slow
+            # decision look like two requests.
+            kind = payload.get("notification_type")
+            if kind == "permission_prompt":
+                rec["kind"] = "awaiting"
+            elif kind == "idle_prompt":
+                rec["kind"] = "idle"
+            else:
+                guessed = _notification_kind(payload.get("message"))
+                rec["kind"] = "awaiting" if guessed == "permission" else guessed
 
     elif code in ("pc", "pcd"):
         rec["trig"] = _short(payload.get("trigger"), 16)

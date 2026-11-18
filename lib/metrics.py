@@ -49,8 +49,11 @@ class _Session:
 MAX_OPEN_CALLS = 32
 
 # Outcomes a permission request can have, once what followed it is known.
-APPROVED, DECLINED, INTERRUPTED, UNRESOLVED = (
-    "approved", "declined", "interrupted", "unresolved")
+APPROVED, DECLINED, INTERRUPTED, UNRESOLVED, AUTO_DENIED = (
+    "approved", "declined", "interrupted", "unresolved", "auto_denied")
+
+# Outcomes that are not a person's decision, and so stay out of the rate.
+NOT_A_DECISION = (UNRESOLVED, AUTO_DENIED)
 
 
 class Analysis:
@@ -261,11 +264,27 @@ class Analysis:
             self._ask_call(session, rec, t)
 
     def _on_fail(self, session, rec, t):
-        # Cursor announces a failed call outright. It still ran, so whatever
-        # permission it needed had been given.
+        # Claude Code and Cursor announce a failed call outright. It still
+        # ran, so whatever permission it needed had been given. Without this,
+        # a call that was approved and then failed never reached PostToolUse
+        # (which fires only on success) and was counted as refused.
         self._run_call(session, rec, t)
         self.exit_ok.add(False)
         self.tool_errors.add(True)
+        if "intr" in rec:
+            self.interrupt_capable = True
+            if rec["intr"]:
+                self.interrupts += 1
+
+    def _on_denied(self, session, rec, t):
+        # Auto mode's classifier refused the call. Nobody was asked, so this is
+        # recorded but kept out of the person's approval rate.
+        call = self._find_call(session, rec)
+        if call is None:
+            return
+        session.calls.remove(call)
+        if call["asked"] is not None:
+            self._decide(call, AUTO_DENIED, t)
 
     def _on_int(self, session, rec, t):
         # Codex reports an interruption as an event of its own.
@@ -373,7 +392,7 @@ class Analysis:
             return
         session.calls.remove(call)
         if call["asked"] is not None:
-            self._decide(call, APPROVED, t)
+            self._decide(call, APPROVED, t, rec.get("ms") or 0)
 
     def _close_turn(self, session, t, outcome):
         for call in session.calls:
@@ -381,15 +400,17 @@ class Analysis:
                 self._decide(call, outcome, t)
         session.calls = []
 
-    def _decide(self, call, outcome, t):
+    def _decide(self, call, outcome, t, run_ms=0):
         self.approval_kind.add(outcome)
-        if outcome != UNRESOLVED:
-            self.permission_approved.add(outcome == APPROVED)
-            # Upper bound on the decision: request to the event that settled
-            # it. When approved, that event also includes the tool's own run.
-            waited = (t - call["asked"]) / 1000.0
-            if 0 <= waited <= config.MAX_REVIEW_PAUSE_S:
-                self.permission_latency.add(waited)
+        if outcome in NOT_A_DECISION:
+            return
+        self.permission_approved.add(outcome == APPROVED)
+        # Request to the event that settled it, minus the tool's own run time
+        # where the tool reports it. Still an upper bound: the agent's own
+        # overhead between the click and the call is in there too.
+        waited = (t - call["asked"] - run_ms) / 1000.0
+        if 0 <= waited <= config.MAX_REVIEW_PAUSE_S:
+            self.permission_latency.add(waited)
 
     def finish(self):
         for session in self.sessions.values():
@@ -451,8 +472,8 @@ def categories(a):
                       "From the permission request to the answer, how long?",
                       a.permission_latency, "seconds",
                       "Upper bound: measured to the event that settled the "
-                      "request, which for an approval includes the tool's "
-                      "own run time."),
+                      "request, with the tool's own run time removed where "
+                      "the tool reports it."),
                 _stat("human_wait", "Tool waiting on a human",
                       "How long did the tool sit idle waiting for an answer?",
                       a.human_wait, "seconds"),
@@ -505,8 +526,8 @@ def categories(a):
                         a.interrupts if a.interrupt_capable else None,
                         "count" if a.interrupt_capable else "unavailable",
                         None, None if a.interrupt_capable else
-                        "Only Codex and Cursor report an interruption; "
-                        "Claude Code does not."),
+                        "No session in this data came from a tool that "
+                        "reports interruptions."),
             ],
         },
         {

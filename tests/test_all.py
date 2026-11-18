@@ -483,8 +483,9 @@ def test_settings_safety():
         data = json.load(open(path, encoding="utf-8"))
         commands = _commands_in(data)
         ours = [c for c in commands if installer.HOOK_FILE in c]
-        check("installing twice registers each event once", len(ours) == 9,
-              len(ours))
+        expected = len(installer.EVENTS["claude"])
+        check("installing twice registers each event once",
+              len(ours) == expected, "%d vs %d" % (len(ours), expected))
         check("unrelated settings preserved", data.get("model") == "opus")
         check("another tool's hook preserved",
               any("/opt/other/tool.sh" in c for c in commands), commands)
@@ -492,8 +493,8 @@ def test_settings_safety():
         result = installer.uninstall(settings_path=path)
         data = json.load(open(path, encoding="utf-8"))
         commands = _commands_in(data)
-        check("uninstall removes exactly our entries", result["removed"] == 9,
-              result["removed"])
+        check("uninstall removes exactly our entries",
+              result["removed"] == expected, result["removed"])
         check("ours all gone",
               not any(installer.HOOK_FILE in c for c in commands), commands)
         check("another tool's hook still there",
@@ -775,6 +776,97 @@ def test_permission_request_is_attributable(home):
           pre.get("uid") == record.get("uid"), (pre.get("uid"), record.get("uid")))
 
 
+def test_claude_permission_events(home):
+    """Claude Code's own permission, failure and denial events."""
+    print("\nClaude Code permission events are read correctly")
+    from lib.metrics import Analysis
+
+    secrets = {"suggestion": "SUGGESTED rm -rf node_modules",
+               "error": "Exit code 1 STACKTRACE-SECRET",
+               "reason": "CLASSIFIER-REASON-SECRET"}
+    events = [
+        ("PermissionRequest", {"tool_name": "Bash",
+                               "tool_input": {"command": "touch /tmp/x"},
+                               "permission_suggestions": [
+                                   {"rules": [{"ruleContent":
+                                               secrets["suggestion"]}]}]}),
+        ("PostToolUseFailure", {"tool_name": "Bash", "tool_use_id": "toolu_A",
+                                "tool_input": {"command": "mkdir /nope/x"},
+                                "error": secrets["error"],
+                                "is_interrupt": False, "duration_ms": 40}),
+        ("PermissionDenied", {"tool_name": "Bash", "tool_use_id": "toolu_B",
+                              "tool_input": {"command": "rm -rf /tmp/b"},
+                              "reason": secrets["reason"]}),
+        ("Notification", {"notification_type": "permission_prompt",
+                          "message": "Claude needs your permission"}),
+    ]
+    records = {}
+    for name, extra in events:
+        payload = dict({"hook_event_name": name, "session_id": "c9",
+                        "cwd": "/p"}, **extra)
+        records[name] = hook.build_record(name, payload, "claude")
+        run_hook(payload, home, source="claude")
+
+    req = records["PermissionRequest"]
+    check("PermissionRequest is the permission signal",
+          req["e"] == "note" and req["kind"] == "permission"
+          and req.get("tool") == "Bash", req)
+    fail = records["PostToolUseFailure"]
+    check("PostToolUseFailure is recorded as a failed call that ran",
+          fail["e"] == "fail" and fail["ok"] is False
+          and fail.get("intr") is False and fail.get("ms") == 40, fail)
+    check("PermissionDenied is recorded as an auto-mode refusal",
+          records["PermissionDenied"]["e"] == "denied", records["PermissionDenied"])
+    check("the late Notification is not mistaken for a second request",
+          records["Notification"]["kind"] == "awaiting", records["Notification"])
+
+    blob = json.dumps(events_of(home), ensure_ascii=False)
+    for label, needle in secrets.items():
+        check("no %s text in the store" % label, needle not in blob)
+
+    def outcome(seq):
+        a = Analysis()
+        for t, e, extra in seq:
+            a.feed(dict({"t": t, "e": e, "s": "s1", "src": "claude"}, **extra))
+        a.finish()
+        return a
+
+    bash = {"tool": "Bash", "grp": "execute"}
+    ask = {"kind": "permission", "tool": "Bash"}
+    a = outcome([(0, "pre", dict(bash, uid="u1")), (5, "note", ask),
+                 (6000, "note", {"kind": "awaiting"}),
+                 (9000, "post", dict(bash, uid="u1", ok=True)),
+                 (9500, "stop", {})])
+    check("a slow approval with its late Notification counts once",
+          dict(a.approval_kind) == {"approved": 1}, dict(a.approval_kind))
+
+    a = outcome([(0, "pre", dict(bash, uid="u2")), (5, "note", ask),
+                 (2000, "fail", dict(bash, uid="u2", ok=False, intr=False)),
+                 (2500, "stop", {})])
+    check("approved then failed is approved, not declined",
+          dict(a.approval_kind) == {"approved": 1}, dict(a.approval_kind))
+
+    a = outcome([(0, "pre", dict(bash, uid="u3")), (5, "note", ask),
+                 (300, "denied", dict(bash, uid="u3")), (500, "stop", {})])
+    check("an auto-mode refusal is not counted as the person's decision",
+          dict(a.approval_kind) == {"auto_denied": 1}
+          and a.permission_approved.value is None, dict(a.approval_kind))
+
+    a = outcome([(0, "pre", dict(bash, uid="u4")), (0, "note", ask),
+                 (5000, "post", dict(bash, uid="u4", ok=True, ms=4000)),
+                 (6000, "stop", {})])
+    check("the tool's own run time is taken out of the decision time",
+          a.permission_latency.n == 1
+          and abs(a.permission_latency.mean - 1.0) < 0.01,
+          a.permission_latency.mean)
+
+    a = outcome([(0, "pre", dict(bash, uid="u5")),
+                 (900, "fail", dict(bash, uid="u5", ok=False, intr=True)),
+                 (1000, "stop", {})])
+    check("Claude Code interruptions are now counted",
+          a.interrupt_capable and a.interrupts == 1, a.interrupts)
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -835,6 +927,7 @@ def main():
         test_installs_into_three_configs()
         test_permission_decisions()
         test_permission_request_is_attributable(home)
+        test_claude_permission_events(home)
         test_no_network_or_exec()
         test_nothing_untranslated()
     finally:
