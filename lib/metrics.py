@@ -79,6 +79,9 @@ class Analysis:
         self.permission_approved = Ratio()
         self.approval_kind = Tally()
         self.mode_changes = 0
+        self.mode_comparisons = 0
+        self.codex_permission_requests = 0
+        self.codex_permission_decisions = 0
         self.exit_ok = Ratio()
         self.tool_errors = Ratio()
         self.repeat_on_error = Ratio()
@@ -115,6 +118,7 @@ class Analysis:
         # bookkeeping
         self.sessions = {}
         self.session_count = 0
+        self.saw_codex = False
         self.evicted = 0
         self.first_t = None
         self.last_t = None
@@ -128,6 +132,7 @@ class Analysis:
             return
         code = rec.get("e")
         sid = rec.get("s") or "~none"
+        self.saw_codex |= rec.get("src") == "codex"
 
         if self.first_t is None or t < self.first_t:
             self.first_t = t
@@ -135,7 +140,16 @@ class Analysis:
             self.last_t = t
         self.days.add(int(t // 86_400_000))
 
+        if code == "decision":
+            self._record_approval(rec)
+            return
         session = self._session(sid, t)
+        mode = rec.get("mode")
+        if rec.get("s") and mode:
+            if session.mode is not None:
+                self.mode_comparisons += 1
+                self.mode_changes += mode != session.mode
+            session.mode = mode
         gap_s = (t - session.last) / 1000.0
         if gap_s >= 0:
             self.idle_gaps.add(gap_s)
@@ -188,7 +202,6 @@ class Analysis:
             self.projects.add(rec["proj"])
         if rec.get("cfg") is not None:
             self.settings_seen.add(rec["cfg"])
-        session.mode = rec.get("mode") or session.mode
 
     def _on_up(self, session, rec, t):
         # A new message means the previous turn is over, whatever was still
@@ -197,21 +210,14 @@ class Analysis:
         session.turn_start = t
         session.turn_lines = 0
         self._resolve_pause(session, t)
-        # The mode in force when the person wrote. A different one from last
-        # time means they changed it (Shift+Tab in Claude Code, /permissions
-        # in Codex). This was declared and reported but never counted.
-        mode = rec.get("mode")
-        if mode:
-            if session.mode and mode != session.mode:
-                self.mode_changes += 1
-            session.mode = mode
 
     def _on_pre(self, session, rec, t):
         self._resolve_pause(session, t)
         # A new request does NOT settle the previous one. Calls can run in
         # parallel, and a refused call is often followed by another attempt
         # in the same turn; both are decided at the end of the turn instead.
-        self._open_call(session, rec, t)
+        if rec.get("src") != "codex":
+            self._open_call(session, rec, t)
 
     def _on_post(self, session, rec, t):
         self._run_call(session, rec, t)
@@ -255,7 +261,8 @@ class Analysis:
             self.explore_ops += 1
             if session.writes == 0:
                 session.reads_before_write += 1
-        elif group == "write":
+        edited = group == "write" and ok is not False
+        if edited:
             self.write_ops += 1
             if session.writes == 0:
                 self.review_before_first_edit.add(session.reads_before_write)
@@ -277,7 +284,7 @@ class Analysis:
             if session.edit_open:
                 self.verify_before_continue.add(True)
                 session.edit_open = False
-        elif group == "write" and session.edit_open and session.writes > 1:
+        elif edited and session.edit_open and session.writes > 1:
             # A second edit arrived with no verification between the two.
             self.verify_before_continue.add(False)
 
@@ -294,6 +301,12 @@ class Analysis:
         self._count_lines(session, rec)
 
     def _on_note(self, session, rec, t):
+        # Codex emits the request before the approval flow. A subsequent
+        # tool call or prompt cannot establish the decision or its time.
+        if rec.get("src") == "codex":
+            if rec.get("kind") == "permission":
+                self.codex_permission_requests += 1
+            return
         session.note_t = t
         session.note_kind = rec.get("kind")
         if rec.get("kind") == "permission":
@@ -373,6 +386,17 @@ class Analysis:
         self._new_episode(session, t)
 
     # ── shared derivations ───────────────────────────────────────────────────
+
+    def _record_approval(self, rec):
+        outcome = rec.get("outcome")
+        elapsed = rec.get("ms")
+        if rec.get("src") != "codex" or outcome not in ("approved", "declined"):
+            return
+        self.codex_permission_decisions += 1
+        self.permission_approved.add(outcome == "approved")
+        self.approval_kind.add(outcome)
+        if type(elapsed) is int and elapsed >= 0:
+            self.permission_latency.add(elapsed / 1000)
 
     def _resolve_pause(self, session, t):
         """Close out the two pauses that end when the human acts again."""
@@ -519,6 +543,15 @@ def _tally(key, title, question, tally, note=None):
 
 def categories(a):
     """The six families, in the order the specification presents them."""
+    codex_permission_note = (
+        "Codex hooks recorded %d requests. The App Server bridge recorded %d decisions."
+        % (a.codex_permission_requests, a.codex_permission_decisions)
+        if a.saw_codex else None
+    )
+    codex_exit_note = (
+        "Codex shell calls enter this metric only when the hook receives a status."
+        if a.saw_codex else None
+    )
     return [
         {
             "key": "timing",
@@ -537,12 +570,13 @@ def categories(a):
                        "What share of pauses were shorter than two seconds?",
                        a.glance),
                 _stat("permission_latency", "Permission decision latency",
-                      "From the permission request to approving it, how long?",
+                      "From the permission request to the recorded decision, how long?",
                       a.permission_latency, "seconds",
-                      "Approvals only, as an upper bound: measured to the "
+                      "For inferred approvals, an upper bound: measured to the "
                       "moment the call ran, with the tool's own run time "
-                      "removed. Refusals cannot be timed, because no event "
-                      "marks the moment of refusing."),
+                      "removed. Inferred refusals cannot be timed, because no event "
+                      "marks the moment of refusing. Codex bridge decisions are timed "
+                      "directly from the request to the response."),
                 _stat("human_wait", "Tool waiting on a human",
                       "How long did the tool sit idle waiting for an answer?",
                       a.human_wait, "seconds"),
@@ -574,19 +608,21 @@ def categories(a):
                        "Read from what followed each request: the call ran "
                        "(approved) or the turn ended without it (declined or "
                        "interrupted). Requests still open when recording "
-                       "stopped are excluded."),
+                       "stopped are excluded. Codex uses matched App Server responses."),
                 _tally("approval_kind", "Permission outcomes",
                        "How are permission decisions distributed?",
-                       a.approval_kind),
+                       a.approval_kind, codex_permission_note),
                 _metric("mode_changes", "Permission-mode changes",
-                        "How often did the developer change the tool's latitude?",
-                        a.mode_changes, "count"),
+                        "How many permission-mode changes were observed within a session?",
+                        a.mode_changes if a.mode_comparisons else None, "count",
+                        a.mode_comparisons,
+                        "Requires at least two mode readings in the same session."),
                 _ratio("real_exit_ok", "Real exit status",
                        "What share of operations genuinely succeeded?",
-                       a.exit_ok),
+                       a.exit_ok, codex_exit_note),
                 _ratio("tool_error_rate", "Tool error rate",
                        "What share of operations ended in an error?",
-                       a.tool_errors),
+                       a.tool_errors, codex_exit_note),
                 _ratio("repeat_on_error", "Repeat on the same failure",
                        "After a failure, how often was the same thing retried "
                        "on the same target?", a.repeat_on_error),

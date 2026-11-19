@@ -597,6 +597,63 @@ def test_three_tools(home):
           hook.build_record("Notification", {}, "cursor") is None)
 
 
+def test_codex_report_metrics():
+    print("\nCodex hook events reach the report")
+    analysis = metrics.Analysis()
+
+    def feed(event, timestamp, **payload):
+        payload.setdefault("session_id", "codex-test-session")
+        record = hook.build_record(event, payload, "codex")
+        record["t"] = timestamp
+        analysis.feed(record)
+        return record
+
+    feed("SessionStart", 1000, permission_mode="default")
+    feed("UserPromptSubmit", 2000)
+    feed("PostToolUse", 3000, tool_name="apply_patch",
+         tool_input={"command": "*** Begin Patch\n*** End Patch"},
+         tool_response={"success": True})
+    failure = feed("PostToolUse", 4000, tool_name="Bash",
+                   tool_response={"exit_code": 1})
+    desktop = feed("PostToolUse", 5000, tool_name="Bash", tool_response="")
+    verification = feed(
+        "PostToolUse", 6000, tool_name="Bash",
+        tool_input={"command": 'python -m unittest discover -p "test_calculator.py"'},
+        tool_response="Chunk ID: abc\nWall time: 0.01 seconds\nProcess exited with code 0\n",
+    )
+    feed("Interrupt", 7000)
+    feed("Stop", 8000, stop_hook_active=True)
+    feed("PreToolUse", 9000, tool_name="Bash", permission_mode="default")
+    feed("PermissionRequest", 10000)
+    feed("PostToolUse", 11000, tool_name="Bash", tool_response="",
+         permission_mode="bypassPermission")
+    feed("UserPromptSubmit", 12000)
+    feed("SessionStart", 13000, session_id="another-session", permission_mode="default")
+    analysis.finish()
+
+    check("Codex counts an explicit interruption once", analysis.interrupts == 1)
+    check("Codex records supplied exit status only",
+          failure["ok"] is False and desktop["ok"] is None
+          and verification["ok"] is True and analysis.exit_ok.n == 3
+          and analysis.tool_errors.value == 1 / 3)
+    check("Codex counts unittest after apply_patch",
+          analysis.verify_coverage.value == 1 and analysis.time_to_first_verify.mean == 5)
+    check("Codex does not infer permission decisions",
+          analysis.permission_approved.n == 0 and analysis.permission_latency.n == 0
+          and not analysis.approval_kind and analysis.codex_permission_requests == 1)
+    check("Codex counts mode changes within the same session",
+          analysis.mode_changes == 1 and analysis.mode_comparisons == 2)
+
+    for timestamp, decision in ((14000, "approved"), (15000, "declined")):
+        analysis.feed({"t": timestamp, "e": "decision", "s": "codex-test-session",
+                       "src": "codex", "outcome": decision, "ms": 500})
+    check("Codex bridge decisions supply outcomes and timing",
+          dict(analysis.approval_kind) == {"approved": 1, "declined": 1}
+          and analysis.permission_approved.value == 0.5
+          and analysis.permission_latency.n == 2
+          and analysis.codex_permission_decisions == 2)
+
+
 def test_no_text_from_any_tool(home):
     """Each tool hands over something the others do not. None is kept."""
     print("\nNo tool's private fields are retained")
@@ -677,6 +734,10 @@ def test_installs_into_three_configs():
             if source == "cursor":
                 check("cursor config carries its required version field",
                       data.get("version") == 1, data.get("version"))
+            if source == "codex":
+                interrupt = data["hooks"]["Interrupt"][0]["hooks"][0]
+                check("Codex Interrupt uses a supported timeout",
+                      1 <= interrupt["timeout"] <= 3)
 
             removed = installer.uninstall_one(source, path=path)
             blob = json.dumps(json.load(open(path, encoding="utf-8")))
@@ -697,7 +758,7 @@ def test_permission_decisions():
     def outcome(seq):
         a = Analysis()
         for t, e, extra in seq:
-            a.feed(dict({"t": t, "e": e, "s": "s1", "src": "codex"}, **extra))
+            a.feed(dict({"t": t, "e": e, "s": "s1", "src": "claude"}, **extra))
         a.finish()
         return dict(a.approval_kind), a.permission_approved.value
 
@@ -716,7 +777,7 @@ def test_permission_decisions():
         ("a retry that ran is not mistaken for the refused call",
          [(0, "pre", bash), (100, "note", ask), (3000, "pre", bash),
           (3100, "post", ran), (4000, "stop", {})], {"declined": 1}),
-        ("a Codex interruption is recorded as such",
+        ("an explicit interruption is recorded as such",
          [(0, "pre", bash), (100, "note", ask), (3000, "int", {})],
          {"interrupted": 1}),
         ("a new message ends the turn and settles the request",
@@ -1157,6 +1218,7 @@ def main():
         test_halts_when_slow(home)
         test_settings_safety()
         test_three_tools(home)
+        test_codex_report_metrics()
         test_no_text_from_any_tool(home)
         test_installs_into_three_configs()
         test_permission_decisions()

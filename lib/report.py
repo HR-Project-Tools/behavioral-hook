@@ -118,7 +118,7 @@ def render(result, name):
         rows = []
         for item in category["items"]:
             support = ""
-            if item["thin"]:
+            if item["thin"] and item["n"]:
                 support = ('<div class="thin">too few observations '
                            '(%s)</div>' % _num(item["n"]))
             elif item["n"]:

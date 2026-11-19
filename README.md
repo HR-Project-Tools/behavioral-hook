@@ -1,5 +1,7 @@
 # Behavioural telemetry hook
 
+If you received this tool for a study, start with the [participant guide](PARTICIPANT_GUIDE.md).
+
 A hook is a short program that a coding tool calls by itself, at the moment
 each event happens, handing it the details of that event. This hook installs on
 a developer's own machine, records **how the work was done**, processes
@@ -41,7 +43,7 @@ registration records an absolute path.
 
 ```sh
 git clone https://github.com/HR-Project-Tools/behavioral-hook.git
-cd hr-behavioral-hook
+cd behavioral-hook
 ```
 
 ### 2. Check your Python
@@ -112,16 +114,9 @@ status` shows no data after you have worked for a while.
 
 ### 5. Work normally
 
-Nothing is required of you. There is no command to run, no prompt to answer,
-and no perceptible change in speed.
-
-| Elapsed | What becomes available |
-|---|---|
-| Immediately | Recording starts |
-| End of day 1 | Overall activity figures |
-| Day 2 | Review and verification patterns |
-| Day 3 | Permission decision behaviour |
-| **End of week 1** | **Every metric has enough data — you are done** |
+The regular hooks record as you work. For Codex approval outcomes and timing,
+use the [tracked Codex session](#record-codex-approval-decisions). Metrics
+depend on the events your coding tool emits and the actions you take.
 
 Check in whenever you like:
 
@@ -292,12 +287,13 @@ counted from its `afterFileEdit` event.
 
 **How a permission decision is known.** A permission request is recorded the
 moment it is raised, before anyone has answered it, so the record itself
-cannot say what was chosen. The analysis reads the answer from what followed:
-if the call the request was about then ran, it was approved; if the turn
-ended without it running, it was declined, or interrupted where Codex says
-so. Requests are joined to their calls by the tool's own call id where one is
-sent (Claude Code and Codex send it), and requests still open when recording
-stopped are reported as unresolved and left out of the rate.
+cannot say what was chosen. For Claude Code and Cursor, the analysis reads
+the answer from what followed: if the call then ran, it was approved; if the
+turn ended without it running, it was declined or interrupted. Requests still
+open when recording stopped are reported as unresolved and excluded from the rate.
+For Codex, outcomes and timing come from matched App Server responses captured
+by the tracked client or bridge. Hook requests alone are counted but never
+used to infer a person's decision.
 
 Claude Code's `PermissionRequest` event is what marks a request: it fires the
 moment the prompt appears. Its `Notification` arrives about six seconds later
@@ -358,6 +354,34 @@ the hooks are not firing and that participant should use the CLI instead.
 events that fire on every inline completion — potentially hundreds a minute.
 Registering them would break the latency budget this hook is built around, so
 only Agent events are registered. Tab-driven work is therefore invisible here.
+
+### Record Codex approval decisions
+
+On macOS or Linux, install the Codex hooks and start a tracked session in one step:
+
+```sh
+./install.sh --run-codex
+```
+
+For later sessions, use `./wbt codex` from the project. Enter your prompts in
+the terminal and choose approve or deny when Codex requests approval. Type
+`/exit` to write `Hook_codex_approvals.html` and its JSON companion to the
+report directory. For a single prompt and a named report, run
+`./wbt codex --name approval-test "your prompt"`.
+
+For a client that lets you configure its Codex App Server stdio command, launch
+the server through this bridge:
+
+```sh
+python3 /absolute/path/to/behavioral-hook/codex_approval_bridge.py
+```
+
+Use that command as the client's App Server executable and arguments. Additional
+arguments are passed to `codex app-server`. Approve or decline a command or file
+change in that client, then run `./wbt report --name your-name`. The report uses
+matched responses to calculate the approval rate, outcomes, and elapsed time.
+The bridge works on its own connection. Approvals made in the standard Desktop
+app and historical hook records are outside its coverage.
 
 Where each tool keeps its configuration:
 

@@ -165,10 +165,11 @@ def _entry(source, light, python):
             # Cursor takes a flat list of hook definitions per event.
             hooks[event] = [{"command": line, "timeout": TIMEOUT_S}]
         else:
+            timeout = 3 if source == "codex" and event == "Interrupt" else TIMEOUT_S
             hooks[event] = [{
                 "matcher": "*",
                 "hooks": [{"type": "command", "command": line,
-                           "timeout": TIMEOUT_S}],
+                           "timeout": timeout}],
             }]
     return hooks, chosen
 

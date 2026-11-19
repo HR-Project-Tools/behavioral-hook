@@ -76,8 +76,9 @@ def do_install(argv):
     print("  already open are not covered.")
     if "codex" in chosen:
         print()
-        print("  Codex only: it will ask you to trust the new hook on next")
-        print("  start. Run /hooks and approve it, or nothing is recorded.")
+        print("  Start a tracked Codex session: ./wbt codex")
+        print("  Approval decisions are recorded there and a report is written when you exit.")
+        print("  Trust the installed hooks in Codex to collect the other hook metrics.")
     print()
     print("  Status: ./wbt status     Remove: ./uninstall.sh")
     return 1 if failed else 0

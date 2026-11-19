@@ -671,7 +671,7 @@ def build_record(event, payload, source):
 
     if code == "ss":
         rec["start"] = _short(payload.get("source"), 16)
-        rec["mode"] = _short(payload.get("permission_mode"), 16)
+        rec["mode"] = _short(payload.get("permission_mode"), 48)
         # Brackets are kept: `claude-opus-4-8[1m]` is the 1M-context variant,
         # and stripping them produced `claude-opus-4-81m`, a model that does
         # not exist.
@@ -687,7 +687,7 @@ def build_record(event, payload, source):
         # NEVER_READ. Only the permission mode is taken, once per message,
         # because it is what shows the person changing how much latitude the
         # tool has partway through a session.
-        mode = _short(payload.get("permission_mode"), 16)
+        mode = _short(payload.get("permission_mode"), 48)
         if mode:
             rec["mode"] = mode
 
@@ -752,6 +752,8 @@ def build_record(event, payload, source):
                 # Reading tool_response here left every Cursor success
                 # unrecorded and its success rate at 0%.
                 rec["ok"] = True
+            elif source == "codex" and tool in ("Bash", "shell", "exec_command"):
+                rec["ok"] = _codex_shell_succeeded(_result_of(payload))
             else:
                 rec["ok"] = _succeeded(_result_of(payload))
             # Cursor's own edits are counted from afterFileEdit, which carries
@@ -825,6 +827,11 @@ def build_record(event, payload, source):
     elif code == "se":
         rec["why"] = _short(payload.get("reason") or payload.get("status"), 24)
 
+    if source == "codex" and code in ("pre", "post", "note", "stop", "int"):
+        mode = _short(payload.get("permission_mode"), 48)
+        if mode:
+            rec["mode"] = mode
+
     return rec
 
 
@@ -853,6 +860,35 @@ def _succeeded(response):
     if isinstance(response, str):
         return not response[:200].lower().startswith(("error", "<tool_use_error"))
     return True
+
+
+def _codex_shell_succeeded(response):
+    """Read the exit status from Codex's shell result, without retaining it."""
+    if isinstance(response, dict):
+        status = response.get("exit_code")
+        if type(status) is int:
+            return status == 0
+        if any(key in response for key in ("success", "is_error", "error")):
+            return _succeeded(response)
+    if isinstance(response, str):
+        header = response[:256]
+        if header.startswith("<tool_use_error"):
+            return False
+        # Codex prefixes command output with its own execution metadata.
+        line, _, header = header.partition("\n")
+        if line.startswith("Chunk ID: "):
+            line, _, header = header.partition("\n")
+        if not line.startswith("Wall time: "):
+            return None
+        line, _, _ = header.partition("\n")
+        for prefix in ("Process exited with code ", "Exit code: "):
+            if not line.startswith(prefix):
+                continue
+            status = line[len(prefix):].strip()
+            digits = status.removeprefix("-")
+            if digits.isascii() and digits.isdigit():
+                return int(status) == 0
+    return None
 
 
 def _notification_kind(message):

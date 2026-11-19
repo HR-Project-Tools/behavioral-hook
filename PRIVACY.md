@@ -63,9 +63,11 @@ This means:
 
 ## Before anything leaves
 
-Nothing is sent automatically. The hook **has no network code** — no `socket`,
-no `urllib`, no `subprocess`. An automated check reads the syntax tree of every
-file and confirms it, rather than grepping for the words.
+The hook itself has no network access and launches no subprocesses. The optional
+Codex approval bridge launches the local App Server and relays its stdio
+messages. It persists the decision, elapsed milliseconds, event timestamp, and a
+keyed thread identifier. Prompts, commands, paths, and replies pass through the
+connection without being written to the telemetry store.
 
 When you generate a report, the guard in `lib/review.py` inspects every value
 in the bundle and returns two things:

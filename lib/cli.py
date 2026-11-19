@@ -234,6 +234,7 @@ def main(argv=None):
         _say()
         for name, (_fn, help_text) in COMMANDS.items():
             _say("  %-9s %s" % (name, help_text))
+        _say("  %-9s %s" % ("codex", "start Codex with approval tracking and an automatic report"))
         return 0
 
     command = argv.pop(0)

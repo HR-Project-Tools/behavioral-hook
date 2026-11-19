@@ -4,6 +4,7 @@
 #   ./install.sh                  every tool found
 #   ./install.sh --light          skip the highest-frequency event
 #   ./install.sh --tool=cursor    one tool only
+#   ./install.sh --run-codex      install Codex hooks and start a tracked session
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PY=${DEVHOOK_PYTHON:-}
@@ -13,4 +14,9 @@ if [ -z "$PY" ]; then
   done
 fi
 [ -n "$PY" ] || { echo "Python 3.9 or newer was not found." >&2; exit 1; }
+if [ "${1:-}" = "--run-codex" ]; then
+  shift
+  "$PY" -I "$HERE/setup.py" install --tool=codex
+  exec "$PY" -I "$HERE/run.py" codex "$@"
+fi
 "$PY" -I "$HERE/setup.py" install "$@"

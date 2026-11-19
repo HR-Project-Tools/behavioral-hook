@@ -18,4 +18,8 @@ for _stream in (sys.stdout, sys.stderr):
 from lib.cli import main  # noqa: E402
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["codex"]:
+        from codex_session import main as codex_main
+
+        sys.exit(codex_main(sys.argv[2:]))
     sys.exit(main())
