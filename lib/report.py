@@ -59,6 +59,16 @@ def _num(value):
     return "{:,}".format(value) if isinstance(value, int) else str(value)
 
 
+def _duration(value, unit):
+    """A duration in the largest unit that keeps it readable."""
+    seconds = value * 60 if unit == "minutes" else value
+    if seconds < 60:
+        return "%s s" % _num(round(seconds, 1))
+    if seconds < 3600:
+        return "%s min" % _num(round(seconds / 60, 1))
+    return "%s h" % _num(round(seconds / 3600, 1))
+
+
 def _format(item):
     """Render one metric's value for a human, or say plainly that it is absent."""
     value, unit = item["value"], item["unit"]
@@ -68,8 +78,11 @@ def _format(item):
     if unit == "share":
         return '<span class="num">%s%%</span>' % _num(round(value * 100))
     if unit in ("seconds", "minutes"):
-        return '<span class="num">%s %s</span>' % (
-            _num(round(value, 1)), UNIT_LABELS[unit])
+        text = '<span class="num">%s</span>' % _duration(value, unit)
+        if item.get("p90") is not None:
+            text += ('<div class="q">median &middot; 9 in 10 under %s</div>'
+                     % _duration(item["p90"], unit))
+        return text
     if unit == "ratio":
         return '<span class="num">%s</span>' % _num(round(value, 2))
     if unit == "count":

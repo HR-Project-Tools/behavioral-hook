@@ -50,10 +50,13 @@ EVENTS = {
     "codex": ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
               "PermissionRequest", "PreCompact", "Stop", "SubagentStop",
               "SessionEnd", "Interrupt"),
+    # Cursor's beforeShellExecution / afterShellExecution are not registered:
+    # preToolUse and postToolUse already fire for its Shell tool with the same
+    # command, so the shell events only doubled the hook's cost per command
+    # and were never used by the analysis.
     "cursor": ("sessionStart", "beforeSubmitPrompt", "preToolUse",
-               "postToolUse", "postToolUseFailure", "beforeShellExecution",
-               "afterShellExecution", "afterFileEdit", "preCompact", "stop",
-               "subagentStop", "sessionEnd"),
+               "postToolUse", "postToolUseFailure", "afterFileEdit",
+               "preCompact", "stop", "subagentStop", "sessionEnd"),
 }
 
 # `--light` drops the highest-frequency event of each tool, halving the
@@ -61,7 +64,7 @@ EVENTS = {
 LIGHT_SKIP = {
     "claude": ("PreToolUse",),
     "codex": ("PreToolUse",),
-    "cursor": ("preToolUse", "beforeShellExecution"),
+    "cursor": ("preToolUse",),
 }
 
 TIMEOUT_S = 5

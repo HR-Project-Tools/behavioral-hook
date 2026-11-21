@@ -6,6 +6,7 @@ raised — a hook that was interrupted mid-write must not cost the participant
 their whole dataset.
 """
 
+import math
 import json
 import os
 
@@ -38,10 +39,22 @@ class Tally(dict):
         self[key] = self.get(key, 0) + amount
 
 
-class Stats:
-    """Running count, sum and extremes — never the samples themselves."""
+# Fine logarithmic bins for quantiles: each is 5% wider than the last, so a
+# median read from them is within about 2.5% of the exact one, and a value
+# range of a millisecond to a year needs only ~500 bins.
+_QBASE = math.log(1.05)
 
-    __slots__ = ("n", "total", "lo", "hi", "buckets", "_hist")
+
+class Stats:
+    """Running count, sum, extremes and quantile bins — never the samples.
+
+    Timings are heavily skewed: most pauses last seconds and a few last
+    half an hour. A mean is dragged up by the few (the report once showed a
+    330-second "typical" pause), so the reported figure is the median, read
+    from bounded logarithmic bins rather than from a stored list of samples.
+    """
+
+    __slots__ = ("n", "total", "lo", "hi", "buckets", "_hist", "_q", "_zero")
 
     def __init__(self, buckets=None):
         self.n = 0
@@ -50,6 +63,8 @@ class Stats:
         self.hi = None
         self.buckets = buckets
         self._hist = [0] * (len(buckets) + 1) if buckets else None
+        self._q = {}
+        self._zero = 0
 
     def add(self, value):
         try:
@@ -62,6 +77,11 @@ class Stats:
         self.total += value
         self.lo = value if self.lo is None else min(self.lo, value)
         self.hi = value if self.hi is None else max(self.hi, value)
+        if value <= 0:
+            self._zero += 1
+        else:
+            index = int(math.floor(math.log(value) / _QBASE))
+            self._q[index] = self._q.get(index, 0) + 1
         if self._hist is not None:
             for i, edge in enumerate(self.buckets):
                 if value < edge:
@@ -73,6 +93,33 @@ class Stats:
     @property
     def mean(self):
         return self.total / self.n if self.n else None
+
+    def _at(self, k):
+        """The k-th smallest sample (0-based), as its bin's geometric middle."""
+        seen = self._zero
+        if k < seen:
+            return 0.0
+        for index in sorted(self._q):
+            seen += self._q[index]
+            if k < seen:
+                value = math.exp((index + 0.5) * _QBASE)
+                return min(max(value, self.lo), self.hi)
+        return self.hi
+
+    def quantile(self, q):
+        """The q-quantile (0..1), interpolated between neighbouring ranks."""
+        if not self.n:
+            return None
+        rank = q * (self.n - 1)
+        low = int(math.floor(rank))
+        below = self._at(low)
+        if rank == low:
+            return below
+        return below + (self._at(low + 1) - below) * (rank - low)
+
+    @property
+    def median(self):
+        return self.quantile(0.5)
 
     def histogram(self):
         return list(self._hist) if self._hist is not None else None

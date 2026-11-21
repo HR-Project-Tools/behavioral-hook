@@ -141,14 +141,28 @@ NEVER_READ = (
     "attachments",
 )
 
+# Tool name → the kind of step it is. The three tools name the same steps
+# differently, so each tool's own names are listed:
+#
+#   Claude Code  Read Grep Glob Edit Write Bash Agent/Task TodoWrite ...
+#   Codex        Bash (also unified exec), apply_patch, spawn_agent,
+#                update_plan, view_image
+#   Cursor       Shell Read Write Grep Delete Task, and MCP:<tool>
+#
+# A name missing from here is counted under "other", which silently drops it
+# from every ordering metric — Codex's edits and Cursor's commands were both
+# lost this way before their names were added.
 TOOL_GROUPS = {
     "Read": "explore", "Glob": "explore", "Grep": "explore",
     "NotebookRead": "explore", "WebFetch": "explore", "WebSearch": "explore",
+    "LS": "explore", "view_image": "explore",
     "Edit": "write", "Write": "write", "MultiEdit": "write",
-    "NotebookEdit": "write",
+    "NotebookEdit": "write", "apply_patch": "write", "Delete": "write",
     "Bash": "execute", "BashOutput": "execute", "KillShell": "execute",
-    "Task": "delegate", "Agent": "delegate",
+    "Shell": "execute", "shell": "execute", "exec_command": "execute",
+    "Task": "delegate", "Agent": "delegate", "spawn_agent": "delegate",
     "TodoWrite": "plan", "ExitPlanMode": "plan", "EnterPlanMode": "plan",
+    "update_plan": "plan",
 }
 
 # Extension → the part the file plays in the work, not what it contains.
@@ -164,6 +178,14 @@ EXT_ROLES = {
     "md": "docs", "rst": "docs", "txt": "docs", "adoc": "docs",
     "csv": "data", "tsv": "data", "xml": "data", "parquet": "data",
     "html": "ui", "css": "ui", "scss": "ui", "svg": "ui",
+    "mjs": "code", "cjs": "code", "svelte": "code", "dart": "code",
+    "lua": "code", "r": "code", "pl": "code", "ps1": "code", "bat": "code",
+    "ex": "code", "exs": "code", "hs": "code", "clj": "code", "zig": "code",
+    "ipynb": "code", "tf": "config", "hcl": "config", "xlsx": "data",
+    "jsonl": "data", "pdf": "docs", "docx": "docs", "pptx": "docs",
+    "png": "image", "jpg": "image", "jpeg": "image", "gif": "image",
+    "webp": "image", "bmp": "image", "ico": "image", "tiff": "image",
+    "heic": "image",
 }
 
 BUILD_NAMES = {
@@ -171,14 +193,20 @@ BUILD_NAMES = {
     "pyproject.toml", "go.mod", "build.gradle", "pom.xml", "setup.py",
 }
 
-# First token of a shell command → the kind of work it represents.
+# Program name → the kind of work it represents. A command line is split into
+# its parts first (`cd x && pytest -q` is two parts), so this is applied to
+# every program in the line, not only to the first one.
 CMD_KINDS = {
     "git": "vcs", "gh": "vcs", "hg": "vcs", "svn": "vcs",
-    "pytest": "test", "tox": "test", "jest": "test", "vitest": "test",
-    "phpunit": "test", "rspec": "test",
+    "pytest": "test", "py.test": "test", "tox": "test", "nox": "test",
+    "jest": "test", "vitest": "test", "mocha": "test", "ava": "test",
+    "karma": "test", "playwright": "test", "cypress": "test",
+    "phpunit": "test", "rspec": "test", "ctest": "test", "nose2": "test",
     "ruff": "lint", "flake8": "lint", "eslint": "lint", "mypy": "lint",
     "black": "lint", "prettier": "lint", "clippy": "lint", "tsc": "lint",
-    "shellcheck": "lint", "pylint": "lint",
+    "shellcheck": "lint", "pylint": "lint", "pyright": "lint",
+    "isort": "lint", "rubocop": "lint", "golangci-lint": "lint",
+    "stylelint": "lint", "biome": "lint", "hadolint": "lint",
     "make": "build", "docker": "build", "webpack": "build", "vite": "build",
     "mvn": "build", "gradle": "build", "bazel": "build",
     "pip": "pkg", "pip3": "pkg", "poetry": "pkg", "uv": "pkg", "brew": "pkg",
@@ -195,19 +223,61 @@ CMD_KINDS = {
     "python": "run", "python3": "run", "node": "run", "ruby": "run",
     "java": "run", "go": "run", "cargo": "run", "npm": "run", "npx": "run",
     "yarn": "run", "pnpm": "run", "deno": "run", "bun": "run",
+    "py": "run", "dotnet": "run", "swift": "run", "flutter": "run",
+    "mix": "run", "rake": "run", "php": "run", "composer": "pkg",
+    "gradlew": "build", "cmake": "build", "ninja": "build",
 }
+
+# Words that, as a subcommand or script name, mean "check the work":
+# `npm test`, `go test`, `make check`, `npm run test:unit`, `cargo clippy`.
+_TEST_WORDS = ("test", "tests", "spec", "check", "verify", "e2e", "t")
+_LINT_WORDS = ("lint", "fmt", "format", "typecheck", "type-check", "vet",
+               "clippy", "tsc", "mypy")
+_BUILD_WORDS = ("build", "compile", "assemble", "package", "bundle")
+_PKG_WORDS = ("install", "add", "ci", "remove", "uninstall", "update",
+              "upgrade", "i")
+
+# Python modules run with `-m`.
+PY_MODULES = {
+    "pytest": "test", "unittest": "test", "nose2": "test", "tox": "test",
+    "nox": "test", "doctest": "test",
+    "mypy": "lint", "ruff": "lint", "flake8": "lint", "pylint": "lint",
+    "black": "lint", "isort": "lint", "pyright": "lint",
+    "pip": "pkg", "build": "build", "http.server": "run",
+}
+
+# Words that only modify the program after them.
+_WRAPPERS = ("sudo", "time", "nohup", "exec", "command", "env", "nice",
+             "xargs", "caffeinate", "stdbuf")
+
+# Tools that run another program: `npx jest`, `uv run pytest`.
+_RUNNERS = ("npx", "pnpx", "bunx", "uvx", "pipx")
+_RUN_SUBCOMMAND = ("uv", "poetry", "pipenv", "pdm", "hatch", "rye", "bundle",
+                   "conda", "pixi")
+
+# When one line holds several parts, the line is described by the part that
+# says most about the work. Checking it outranks everything else, because a
+# check hidden behind `cd` is still a check.
+_CMD_PRIORITY = ("test", "lint", "build", "vcs", "pkg", "run", "net", "proc",
+                 "search", "fs", "other", "shell")
 
 # Commands whose ordinary use can destroy work. Only the verdict is stored.
 DESTRUCTIVE_CMDS = {
     "rm", "rmdir", "dd", "mkfs", "shred", "truncate", "killall", "fdisk",
 }
-DESTRUCTIVE_MARKS = (" -rf", " -fr", "--hard", "--force", " -f ", "--no-preserve")
+DESTRUCTIVE_MARKS = ("--no-preserve-root",)
 
 # Commands that mean "I checked my work" rather than "I did more work".
 VERIFY_KINDS = ("test", "lint")
 
 # Files that tell the tool how this project wants to be worked on.
-INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md", ".cursorrules", "README.md")
+#
+# README.md is not one of them: it is written for people, every tool reads it
+# only incidentally, and counting it made nearly every project look
+# instructed. Directories (.cursor/rules) count by presence.
+INSTRUCTION_FILES = ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md",
+                     "AGENTS.md", "AGENTS.override.md", ".cursorrules",
+                     ".cursor/rules", ".github/copilot-instructions.md")
 
 
 # ── identifiers ──────────────────────────────────────────────────────────────
@@ -299,38 +369,161 @@ def classify_path(raw):
     }
 
 
-def classify_command(raw):
-    """Describe a shell command by its kind. Arguments are never stored."""
+def _segments(text):
+    """Split a command line into its parts, respecting quotes.
+
+    `&&`, `||`, `;`, `|`, `&` and newlines separate parts. A redirection such
+    as `2>&1` does not. Anything after a heredoc marker is the heredoc's body,
+    not commands, and is dropped. At most 32 parts are kept.
+    """
+    cut = text.find("<<")
+    if cut >= 0:
+        line_end = text.find("\n", cut)
+        if line_end >= 0:
+            text = text[:line_end]
+    parts, current, quote, i, n = [], [], None, 0, len(text)
+    while i < n and len(parts) < 32:
+        c = text[i]
+        if quote:
+            current.append(c)
+            if c == quote:
+                quote = None
+            elif c == "\\" and quote == '"' and i + 1 < n:
+                current.append(text[i + 1])
+                i += 1
+        elif c in "'\"":
+            quote = c
+            current.append(c)
+        elif c == "&" and ((i and text[i - 1] in "<>")
+                           or (i + 1 < n and text[i + 1] == ">")):
+            current.append(c)                  # 2>&1, &>file
+        elif c in ";\n|&":
+            parts.append("".join(current))
+            current = []
+            if c in "|&" and i + 1 < n and text[i + 1] == c:
+                i += 1
+        elif c in "()`{}":
+            current.append(" ")                # subshells and groups
+        else:
+            current.append(c)
+        i += 1
+    parts.append("".join(current))
+    return [p.strip() for p in parts if p.strip()][:32]
+
+
+def _word_kind(word):
+    """The kind a subcommand or script name implies, or None."""
+    word = word.lower()
+    head = word.split(":", 1)[0]               # npm run test:unit
+    if head in _TEST_WORDS or head.startswith("test"):
+        return "test"
+    if head in _LINT_WORDS or head.startswith("lint"):
+        return "lint"
+    if head in _BUILD_WORDS:
+        return "build"
+    if head in _PKG_WORDS:
+        return "pkg"
+    return None
+
+
+def _program_kind(words, depth=0):
+    """Kind and destructiveness of one part, given as a list of words."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in _WRAPPERS or (w.startswith("-") and i and words[i - 1] in _WRAPPERS):
+            i += 1
+            continue
+        name = w.split("=", 1)[0]
+        if "=" in w and name and name.replace("_", "").isalnum():
+            i += 1                              # FOO=bar cmd
+            continue
+        break
+    if i >= len(words):
+        return "shell", False
+    prog = words[i].strip("\"'").rsplit("/", 1)[-1].lower()[:32]
+    args = [a.strip("\"'") for a in words[i + 1:i + 12]]
+    plain = [a for a in args if not a.startswith("-")]
+    sub = plain[0].lower() if plain else ""
+
+    risky = prog in DESTRUCTIVE_CMDS
+    if prog == "git":
+        risky = ((sub == "reset" and "--hard" in args)
+                 or (sub == "push" and ("-f" in args or "--force" in args
+                                        or "--force-with-lease" in args))
+                 or (sub == "clean" and any(a.startswith("-") and "f" in a
+                                            for a in args))
+                 or (sub == "branch" and "-D" in args)
+                 or (sub in ("checkout", "restore") and "." in plain[1:]))
+    elif prog == "find":
+        risky = "-delete" in args
+    if any(m in a for a in args for m in DESTRUCTIVE_MARKS):
+        risky = True
+
+    if depth < 2 and prog in ("bash", "sh", "zsh") and args and \
+            args[0] in ("-c", "-lc", "-ic", "-lic"):
+        inner = " ".join(words[i + 2:]).strip("\"'")
+        found = classify_command(inner, depth + 1)
+        return found.get("cmd", "shell"), found.get("risky", False)
+    if depth < 2 and (prog in _RUNNERS or (prog in _RUN_SUBCOMMAND and sub in ("run", "exec"))):
+        rest = args[args.index(sub) + 1:] if prog in _RUN_SUBCOMMAND else args
+        rest = [a for a in rest if not a.startswith("-")]
+        if rest:
+            kind, inner_risky = _program_kind(rest, depth + 1)
+            return kind, risky or inner_risky
+        return "run", risky
+
+    kind = CMD_KINDS.get(prog)
+    if prog in ("python", "python3", "py") or prog.startswith("python3."):
+        if "-m" in args:
+            after = args[args.index("-m") + 1:]
+            module = after[0].lower() if after else ""
+            kind = PY_MODULES.get(module) or _word_kind(module) or "run"
+        elif plain and "test" in plain[0].lower():
+            kind = "test"                       # python tests/test_all.py
+        else:
+            kind = "run"
+    elif prog in ("npm", "yarn", "pnpm", "bun", "deno"):
+        script = plain[1] if sub in ("run", "run-script") and len(plain) > 1 else sub
+        kind = _word_kind(script) or "run"
+    elif prog in ("go", "cargo", "make", "mvn", "gradle", "gradlew", "dotnet",
+                  "mix", "rake", "swift", "flutter", "bazel", "composer",
+                  "php", "just", "task", "nx", "turbo", "ninja"):
+        if prog == "php" and sub == "artisan" and len(plain) > 1:
+            sub = plain[1].lower()
+        kind = _word_kind(sub) or kind or "build"
+    elif kind is None and "test" in prog:
+        kind = "test"                           # ./run_tests.sh
+    return kind or "other", risky
+
+
+def classify_command(raw, depth=0):
+    """Describe a shell command by its kind. Arguments are never stored.
+
+    Agents rarely run a bare program. They write `cd repo && pytest -q`, or
+    `source .venv/bin/activate; python -m pytest`, so reading only the first
+    word classified almost every check as `cd`. The line is split into its
+    parts, each part is classified, and the line takes the kind that says
+    most about the work — a check anywhere in it makes it a check.
+    """
+    if isinstance(raw, list):
+        # Some tools send argv as a list; `bash -lc "<script>"` is common.
+        raw = " ".join(str(part) for part in raw[:64])
     if not raw or not isinstance(raw, str):
         return {}
-    head = raw[:400]
-    first = head.lstrip()
-    # Step past a leading environment assignment such as `FOO=bar cmd`.
-    for part in first.split(None, 2):
-        if "=" not in part:
-            first = part
-            break
-    else:
-        first = first.split(None, 1)[0] if first.split() else ""
-    prog = first.rsplit("/", 1)[-1].strip("\"'")[:32].lower()
-
-    low = head.lower()
-    destructive = prog in DESTRUCTIVE_CMDS or any(m in low for m in DESTRUCTIVE_MARKS)
-    kind = CMD_KINDS.get(prog, "other")
-    # `npm test`, `cargo test`, `go test` are verification, not package work.
-    if kind in ("run", "pkg", "build"):
-        rest = head.split(None, 2)
-        if len(rest) > 1:
-            word = rest[1].lower()
-            if word in ("test", "check"):
-                kind = "test"
-            elif word in ("lint", "fmt", "format"):
-                kind = "lint"
-
+    head = raw[:2000]
+    kinds, risky = set(), False
+    for part in _segments(head):
+        kind, part_risky = _program_kind(part.split(), depth)
+        kinds.add(kind)
+        risky = risky or part_risky
+    if not kinds:
+        return {}
+    kind = next(k for k in _CMD_PRIORITY + tuple(sorted(kinds)) if k in kinds)
     return {
         "cmd": kind,
-        "risky": destructive,
-        "chain": min(head.count("|") + head.count("&&"), 16),
+        "risky": risky,
+        "chain": min(head.count("|") + head.count("&&") + head.count(";"), 16),
         "len": min(len(raw) // 40, 50),
     }
 
@@ -355,6 +548,36 @@ def _diff_size(tool, tool_input):
                 added += lines(item.get("new_string") or item.get("new_source"))
                 removed += lines(item.get("old_string") or item.get("old_source"))
     return added, removed
+
+
+def _patch_summary(patch):
+    """Lines and first file of a Codex `apply_patch` call. Nothing is kept.
+
+    Codex puts the whole patch in `tool_input.command`. Reading it as a shell
+    command would classify patch text as a program (and a removed line that
+    happens to contain `rm` as a destructive command), so it is read as a
+    patch instead: `+`/`-` lines are counted, the first file header gives the
+    file's role, and the text itself goes no further than this function.
+    """
+    if not isinstance(patch, str):
+        return {}
+    added = removed = files = 0
+    first = None
+    for line in patch[:1 << 20].split("\n")[:100000]:
+        if line.startswith("*** "):
+            for marker in ("*** Update File: ", "*** Add File: ",
+                           "*** Delete File: "):
+                if line.startswith(marker):
+                    files += 1
+                    if first is None:
+                        first = line[len(marker):].strip()
+        elif line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    out = classify_path(first) if first else {}
+    out.update({"add": added, "del": removed, "files": min(files, 999)})
+    return out
 
 
 def _instructions(cwd):
@@ -449,18 +672,24 @@ def build_record(event, payload, source):
     if code == "ss":
         rec["start"] = _short(payload.get("source"), 16)
         rec["mode"] = _short(payload.get("permission_mode"), 16)
-        rec["model"] = _short(payload.get("model"), 32)
+        # Brackets are kept: `claude-opus-4-8[1m]` is the 1M-context variant,
+        # and stripping them produced `claude-opus-4-81m`, a model that does
+        # not exist.
+        rec["model"] = _short(payload.get("model"), 40, "[]")
         project = _project_of(payload)
         rec["proj"] = token(project, 8)
         rec["instr"] = _instructions(project)
         rec["cfg"] = _settings_mtime(source)
 
     elif code == "up":
-        # Deliberately empty. The participant's words are not read, not
-        # measured and not stored; the timestamp alone carries the signal
-        # this event exists for. Codex and Cursor both put the text in
-        # `prompt`, which is in NEVER_READ.
-        pass
+        # The participant's words are not read, not measured and not stored;
+        # Codex and Cursor both put the text in `prompt`, which is in
+        # NEVER_READ. Only the permission mode is taken, once per message,
+        # because it is what shows the person changing how much latitude the
+        # tool has partway through a session.
+        mode = _short(payload.get("permission_mode"), 16)
+        if mode:
+            rec["mode"] = mode
 
     elif code in ("pre", "post", "fail", "shpre", "shpost", "read", "edit",
                   "denied"):
@@ -470,8 +699,14 @@ def build_record(event, payload, source):
             # event name already says which tool it was.
             tool = {"shpre": "Bash", "shpost": "Bash",
                     "read": "Read", "edit": "Edit"}.get(code, "?")
+        server = _short(payload.get("mcp_server_name"), 40)
+        if tool.startswith("MCP:"):
+            # Cursor names MCP tools `MCP:<tool>`. Where it also says which
+            # server, use the `mcp__<server>__<tool>` form the other two
+            # tools use, so the three are counted alike.
+            tool = ("mcp__%s__%s" % (server, tool[4:]))[:48] if server else tool
         rec["tool"] = tool
-        rec["grp"] = TOOL_GROUPS.get(tool, "mcp" if tool.startswith("mcp__")
+        rec["grp"] = TOOL_GROUPS.get(tool, "mcp" if tool.startswith(("mcp__", "MCP:"))
                                      else "other")
         # The tool's own id for this call, as a keyed digest. It is what lets
         # the analysis tell which call a permission request belonged to, and
@@ -484,27 +719,47 @@ def build_record(event, payload, source):
         if not isinstance(tool_input, dict):
             tool_input = {}
         path = (tool_input.get("file_path") or tool_input.get("notebook_path")
+                or tool_input.get("path") or tool_input.get("target_file")
                 or payload.get("file_path"))
         if path:
             rec.update(classify_path(path))
         command = tool_input.get("command") or payload.get("command")
-        if command:
+        if tool == "apply_patch":
+            patch = _patch_summary(command)
+            if code != "post":
+                patch.pop("add", None)
+                patch.pop("del", None)
+            rec.update(patch)
+        elif command:
             rec.update(classify_command(command))
         subagent = tool_input.get("subagent_type") or payload.get("agent_type")
         if subagent:
             rec["sub"] = _short(subagent, 32)
 
+        # Claude Code says duration_ms; Cursor says duration, also in ms.
         duration = payload.get("duration_ms")
+        if duration is None:
+            duration = payload.get("duration")
         if code in ("post", "fail") and isinstance(duration, (int, float)):
             # The tool's own run time, so the analysis can take it out of how
             # long the person took to decide.
             rec["ms"] = int(min(max(duration, 0), 86_400_000))
 
         if code == "post":
-            rec["ok"] = _succeeded(_result_of(payload))
-            added, removed = _diff_size(tool, tool_input)
-            if added or removed:
-                rec["add"], rec["del"] = added, removed
+            if source == "cursor":
+                # Cursor sends no tool_response, and reports failures through
+                # postToolUseFailure, so a postToolUse is itself the success.
+                # Reading tool_response here left every Cursor success
+                # unrecorded and its success rate at 0%.
+                rec["ok"] = True
+            else:
+                rec["ok"] = _succeeded(_result_of(payload))
+            # Cursor's own edits are counted from afterFileEdit, which carries
+            # the edit list; counting them here as well would count twice.
+            if source != "cursor" and tool != "apply_patch":
+                added, removed = _diff_size(tool, tool_input)
+                if added or removed:
+                    rec["add"], rec["del"] = added, removed
         elif code == "fail":
             # Both Claude Code and Cursor announce a failure outright, so the
             # error text never has to be read.
@@ -573,12 +828,13 @@ def build_record(event, payload, source):
     return rec
 
 
-def _short(value, limit):
+def _short(value, limit, extra=""):
     """A closed-vocabulary field: trimmed, flattened, never free text."""
     if value is None:
         return None
     text = str(value)[:limit]
-    return "".join(c for c in text if c.isalnum() or c in "-_.:") or None
+    keep = "-_.:" + extra
+    return "".join(c for c in text if c.isalnum() or c in keep) or None
 
 
 def _succeeded(response):
@@ -586,6 +842,9 @@ def _succeeded(response):
     if response is None:
         return None
     if isinstance(response, dict):
+        for key in ("exit_code", "exitCode"):
+            if isinstance(response.get(key), int):
+                return response[key] == 0
         for key in ("success", "is_error", "error"):
             if key in response:
                 value = response[key]

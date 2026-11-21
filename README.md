@@ -66,7 +66,7 @@ Hook installed
 ----------------------------------------------------
   Claude Code  12 events ->  /Users/you/.claude/settings.json
                backup: /Users/you/.claude/settings.json.backup-20261116-094132
-  Cursor       12 events ->  /Users/you/.cursor/hooks.json
+  Cursor       10 events ->  /Users/you/.cursor/hooks.json
                backup: /Users/you/.cursor/hooks.json.backup-20261116-094132
 
   Not found on this machine, so skipped: Codex CLI
@@ -268,6 +268,28 @@ One metric, **token and cost consumption**, is reported as *not available*: the
 coding tool does not expose it to a hook. It is listed with that reason rather
 than silently omitted.
 
+**Timings are medians.** Pauses are heavily skewed: most last seconds and a
+few last half an hour, so a mean describes the rare long pause rather than the
+usual one. Each timing shows its median, with the value nine in ten fall under
+beside it; the mean is kept in the JSON bundle. Pauses longer than 30 minutes
+are breaks and are not counted at all.
+
+**How a check is recognised.** Agents rarely run a bare `pytest`; they write
+`cd repo && python -m pytest -q`, `npm run test:unit` or
+`bash -lc "go test ./..."`. Every part of a command line is classified, and a
+test or lint anywhere in it makes the line a check. Only the kind is stored,
+never the command. "Time to first check" is measured from the start of each
+stretch of work (a gap of 15 minutes ends one), because a resumed session can
+span several days.
+
+**The same step under three names.** Each tool names its tools differently:
+Claude Code's `Bash` is Codex's `Bash` and Cursor's `Shell`; an edit is
+`Edit`/`Write` in Claude Code, `apply_patch` in Codex and `Write` in Cursor;
+handing work to a subagent is `Agent`, `spawn_agent` and `Task`. All of them
+map to the same kinds of step, so the three tools are measured alike. Codex
+patches are counted line by line from the patch itself; Cursor's edits are
+counted from its `afterFileEdit` event.
+
 **How a permission decision is known.** A permission request is recorded the
 moment it is raised, before anyone has answered it, so the record itself
 cannot say what was chosen. The analysis reads the answer from what followed:
@@ -283,7 +305,8 @@ and only if nobody has answered, so relying on it would miss every quick
 decision and see only the slow ones. A call that was approved and then failed
 reaches `PostToolUseFailure` rather than `PostToolUse`, and counts as approved.
 Refusals by auto mode's classifier are recorded separately and kept out of the
-person's rate, because nobody was asked.
+person's rate, because nobody was asked. Cursor can report a refused call as a failure of
+type `permission_denied`; that is counted as a refusal, not as an error.
 
 Decision time is measured for approvals only. No event marks the moment
 someone refuses, and Claude Code does not even end the turn after a refusal,
@@ -342,11 +365,13 @@ Where each tool keeps its configuration:
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | 12 |
 | Codex CLI | `~/.codex/hooks.json` | 10 |
-| Cursor | `~/.cursor/hooks.json` | 12 |
+| Cursor | `~/.cursor/hooks.json` | 10 |
 
-Cursor reports more because it splits what the others combine: a shell command
-and a file edit each get their own events, and a failed tool call is announced
-outright rather than left to be read out of the result.
+Cursor also offers `beforeShellExecution` and `afterShellExecution`, which are
+deliberately not registered: its `preToolUse` and `postToolUse` already fire
+for every shell command, so the shell events would double the hook's cost per
+command for no extra information. `afterFileEdit` is registered because it is
+the only event that carries Cursor's edit list, from which lines are counted.
 
 Verified on 2026-11-16 across every platform and interpreter the study
 covers. The suite ran on each; these are the figures it measured there.

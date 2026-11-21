@@ -32,7 +32,7 @@ STRUCTURAL_KEYS = frozenset((
     "value", "items", "categories", "n", "thin", "span", "source",
     "days", "sessions", "first_ms", "last_ms", "events_read", "files",
     "damaged_lines", "oversize_lines", "truncated", "sessions_evicted",
-    "added", "removed",
+    "added", "removed", "mean", "p90",
 )) | LABEL_KEYS
 
 # Values that are names from the environment: allowed, but always surfaced.

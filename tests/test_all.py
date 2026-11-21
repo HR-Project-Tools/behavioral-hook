@@ -935,6 +935,172 @@ def test_cli_name_spellings():
           (second, seen))
 
 
+def _run_payloads(events, source):
+    """Feed (event, payload, t_ms) through the hook and the analysis."""
+    from lib.metrics import Analysis
+    a = Analysis()
+    records = []
+    for event, extra, t in events:
+        payload = dict({"hook_event_name": event, "session_id": "w1",
+                        "cwd": "/p"}, **extra)
+        record = hook.build_record(event, payload, source)
+        if record is None:
+            continue
+        record["t"] = t
+        records.append(record)
+        a.feed(record)
+    a.finish()
+    return a, records
+
+
+def test_verification_is_seen():
+    """Checks are recognised wherever they sit in a command line."""
+    print("\nTests and checks are recognised inside real command lines")
+    cases = [
+        ("cd /repo && python3 tests/test_all.py 2>&1 | tail -3", "test"),
+        ("source .venv/bin/activate; python -m pytest -q", "test"),
+        ("npm run test:unit", "test"),
+        ("pnpm lint", "lint"),
+        ("go test ./...", "test"),
+        ("uv run pytest", "test"),
+        ("bash -lc \"cd x && npx jest\"", "test"),
+        (["bash", "-lc", "cargo test"], "test"),
+        ("cd a && ls", "fs"),
+        ("echo \"pytest && rm -rf /\"", "shell"),
+        ("python3 - <<EOF\nimport pytest\nEOF", "run"),
+    ]
+    for command, expected in cases:
+        got = hook.classify_command(command).get("cmd")
+        check("%-44s -> %s" % (str(command)[:44], expected), got == expected, got)
+    check("a quoted rm -rf is not a destructive command",
+          not hook.classify_command('echo "rm -rf /"')["risky"])
+    check("tail -f is not a destructive command",
+          not hook.classify_command("tail -f log")["risky"])
+    check("git push --force is a destructive command",
+          hook.classify_command("cd r && git push --force")["risky"])
+
+
+def test_codex_specifics():
+    """Codex's patch tool and agent tool are read as what they are."""
+    print("\nCodex: apply_patch is an edit, spawn_agent a delegation")
+    patch = ("*** Begin Patch\n*** Update File: src/app.py\n@@\n-old line\n"
+             "+new line\n+another rm -rf line\n*** End Patch")
+    a, recs = _run_payloads([
+        ("PreToolUse", {"tool_name": "apply_patch",
+                        "tool_input": {"command": patch}}, 1000),
+        ("PostToolUse", {"tool_name": "apply_patch",
+                         "tool_input": {"command": patch},
+                         "tool_response": "Success"}, 2000),
+        ("PostToolUse", {"tool_name": "spawn_agent", "tool_input": {}}, 3000),
+        ("PostToolUse", {"tool_name": "Bash",
+                         "tool_input": {"command": "cd r && pytest"},
+                         "tool_response": {"exit_code": 1}}, 4000),
+    ], "codex")
+    post = recs[1]
+    check("apply_patch is a write step", post.get("grp") == "write", post)
+    check("its lines are counted from the patch",
+          (post.get("add"), post.get("del")) == (2, 1), post)
+    check("its file gets a role, not a name", post.get("role") == "code"
+          and "app.py" not in json.dumps(post), post)
+    check("patch text is never classified as a command", "cmd" not in post
+          and not post.get("risky"), post)
+    check("the patch text is not stored", "new line" not in json.dumps(recs))
+    check("spawn_agent counts as a delegation", a.subagent_calls == 1,
+          a.subagent_calls)
+    check("a non-zero exit code is a failure", recs[3].get("ok") is False,
+          recs[3])
+
+
+def test_cursor_specifics():
+    """Cursor's own names and fields are read correctly."""
+    print("\nCursor: success, duration, MCP names, edits, refusals")
+    a, recs = _run_payloads([
+        ("sessionStart", {"session_id": "w1"}, 500),
+        ("preToolUse", {"tool_name": "Shell", "tool_use_id": "c1",
+                        "tool_input": {"command": "cd r && npm test"}}, 1000),
+        ("postToolUse", {"tool_name": "Shell", "tool_use_id": "c1",
+                         "tool_input": {"command": "cd r && npm test"},
+                         "tool_output": "SECRET OUTPUT", "duration": 1234},
+         2000),
+        ("postToolUse", {"tool_name": "MCP:search", "mcp_server_name": "docs",
+                         "tool_input": {}}, 2500),
+        ("postToolUse", {"tool_name": "Write", "tool_use_id": "c2",
+                         "tool_input": {"file_path": "/p/a.py",
+                                        "content": "x\ny\n"}}, 3000),
+        ("afterFileEdit", {"file_path": "/p/a.py",
+                           "edits": [{"old_string": "a", "new_string": "b\nc"}]},
+         3001),
+        ("postToolUseFailure", {"tool_name": "Delete", "tool_use_id": "c3",
+                                "failure_type": "permission_denied",
+                                "error_message": "SECRET ERR"}, 3500),
+    ], "cursor")
+    shell = recs[2]
+    check("a Shell call is an execute step", shell.get("grp") == "execute",
+          shell)
+    check("a postToolUse is a success", shell.get("ok") is True, shell)
+    check("its duration is read from `duration`", shell.get("ms") == 1234,
+          shell)
+    check("a test behind `cd` is recognised", shell.get("cmd") == "test", shell)
+    check("MCP tools take the shared mcp__server__tool form",
+          recs[3].get("tool") == "mcp__docs__search", recs[3])
+    check("success rate is no longer stuck at zero",
+          a.exit_ok.value == 1.0, a.exit_ok.value)
+    check("edit lines are counted once, from afterFileEdit",
+          (a.lines_added, a.lines_removed) == (2, 1),
+          (a.lines_added, a.lines_removed))
+    check("a refused call is not counted as a tool error",
+          a.tool_errors.value == 0.0, a.tool_errors.value)
+    check("Cursor sessions are left out of the start-kind count",
+          dict(a.start_kind) == {}, dict(a.start_kind))
+    blob = json.dumps(recs)
+    check("no output or error text is stored",
+          "SECRET" not in blob and "x\\ny" not in blob)
+
+
+def test_timing_fixes():
+    """Medians, per-line pauses, first checks and mode changes."""
+    print("\nTimings are medians, and the empty timing metrics now fill")
+    from lib.ingest import Stats
+    st = Stats()
+    for v in [1, 2, 3, 4, 1800]:
+        st.add(v)
+    check("the median ignores one long break",
+          abs(st.median - 3) < 0.2, st.median)
+    check("the mean is still available beside it", st.mean == 362.0, st.mean)
+
+    edit = {"tool_name": "Edit", "tool_input": {"file_path": "/p/a.py",
+            "old_string": "a", "new_string": "b\nc\nd"}}
+    a, _ = _run_payloads([
+        ("SessionStart", {"source": "resume", "model": "claude-opus-4-8[1m]",
+                          "permission_mode": "default"}, 0),
+        ("UserPromptSubmit", {"permission_mode": "default"}, 1000),
+        ("PostToolUse", edit, 2000),
+        ("Stop", {}, 3000),
+        ("UserPromptSubmit", {"permission_mode": "acceptEdits"}, 11000),
+        ("PostToolUse", {"tool_name": "Bash",
+                         "tool_input": {"command": "cd p && pytest"}}, 12000),
+        # A day later, in the same resumed session.
+        ("UserPromptSubmit", {"permission_mode": "acceptEdits"}, 86_400_000),
+        ("PostToolUse", {"tool_name": "Bash",
+                         "tool_input": {"command": "make test"}},
+         86_400_000 + 30_000),
+    ], "claude")
+    check("pause per changed line is filled (8 s over 4 lines)",
+          a.pause_per_line.n == 1 and abs(a.pause_per_line.median - 2) < 0.1,
+          (a.pause_per_line.n, a.pause_per_line.median))
+    check("a permission-mode change is counted", a.mode_changes == 1,
+          a.mode_changes)
+    check("time to first check is per stretch of work, not per session",
+          a.time_to_first_verify.n == 2 and a.time_to_first_verify.hi <= 30,
+          (a.time_to_first_verify.n, a.time_to_first_verify.hi))
+    check("the model keeps its [1m] suffix",
+          dict(a.model_mix) == {"claude-opus-4-8[1m]": 1}, dict(a.model_mix))
+    check("an image is an image, not 'other'",
+          hook.classify_path("/p/shot.png")["role"] == "image")
+    check("README.md is not an instruction file",
+          "README.md" not in hook.INSTRUCTION_FILES)
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -998,6 +1164,10 @@ def main():
         test_claude_permission_events(home)
         test_session_and_delegation_counts(home)
         test_cli_name_spellings()
+        test_verification_is_seen()
+        test_codex_specifics()
+        test_cursor_specifics()
+        test_timing_fixes()
         test_no_network_or_exec()
         test_nothing_untranslated()
     finally:

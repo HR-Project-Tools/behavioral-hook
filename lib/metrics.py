@@ -1,8 +1,10 @@
 """The six families of measurement the report describes.
 
 Everything is computed in one streaming pass with bounded accumulators: a
-counter, a running mean, a ratio or a fixed histogram. No list of samples is
-ever kept, so memory does not grow with the size of the event store.
+counter, a ratio, or a set of fixed bins from which a median is read. No list
+of samples is ever kept, so memory does not grow with the size of the event
+store. Timings are reported as medians, because they are heavily skewed and a
+mean would describe the rare long pause rather than the usual one.
 
 Each metric names the question it answers. A metric with fewer than
 `MIN_OBSERVATIONS` samples is still reported, but marked low-confidence, so a
@@ -23,7 +25,7 @@ class _Session:
     __slots__ = ("start", "last", "last_stop", "calls", "note_t", "note_kind",
                  "writes", "reads_before_write", "first_verify", "edit_open",
                  "ep_start", "ep_edit", "ep_verify", "turn_start", "mode",
-                 "last_fail")
+                 "last_fail", "turn_lines", "stop_lines")
 
     def __init__(self, t):
         self.start = t
@@ -42,6 +44,8 @@ class _Session:
         self.turn_start = None
         self.mode = None
         self.last_fail = None        # (tool, fid) of the most recent failure
+        self.turn_lines = 0          # lines changed in the turn under way
+        self.stop_lines = 0          # ... and in the turn that just ended
 
 
 # How many unfinished tool calls one session may hold. Parallel calls are a
@@ -137,7 +141,7 @@ class Analysis:
             self.idle_gaps.add(gap_s)
             if gap_s > config.EPISODE_GAP_S:
                 self._close_episode(session, session.last)
-                session.ep_start, session.ep_edit, session.ep_verify = t, False, False
+                self._new_episode(session, t)
 
         handler = getattr(self, "_on_" + code, None)
         if handler is not None:
@@ -155,6 +159,11 @@ class Analysis:
             self.session_count += 1
         return session
 
+    @staticmethod
+    def _new_episode(session, t):
+        session.ep_start, session.ep_edit, session.ep_verify = t, False, False
+        session.first_verify = None
+
     def _close_episode(self, session, end_t):
         length = (end_t - session.ep_start) / 1000.0
         if length > 0:
@@ -168,7 +177,10 @@ class Analysis:
         # `start` is how the session began (startup, resume, compact...);
         # `src` is which tool sent it. Tallying `src` here reported the tool
         # name as if it were the start kind.
-        self.start_kind.add(rec.get("start") or "unknown")
+        # Cursor's sessionStart has no such field; its sessions are left out
+        # of this tally rather than filed under a made-up "unknown".
+        if rec.get("start"):
+            self.start_kind.add(rec["start"])
         self.has_instructions.add(bool(rec.get("instr")))
         if rec.get("model"):
             self.model_mix.add(rec["model"])
@@ -176,14 +188,23 @@ class Analysis:
             self.projects.add(rec["proj"])
         if rec.get("cfg") is not None:
             self.settings_seen.add(rec["cfg"])
-        session.mode = rec.get("mode")
+        session.mode = rec.get("mode") or session.mode
 
     def _on_up(self, session, rec, t):
         # A new message means the previous turn is over, whatever was still
         # waiting on an answer in it.
         self._close_turn(session, t, DECLINED)
         session.turn_start = t
+        session.turn_lines = 0
         self._resolve_pause(session, t)
+        # The mode in force when the person wrote. A different one from last
+        # time means they changed it (Shift+Tab in Claude Code, /permissions
+        # in Codex). This was declared and reported but never counted.
+        mode = rec.get("mode")
+        if mode:
+            if session.mode and mode != session.mode:
+                self.mode_changes += 1
+            session.mode = mode
 
     def _on_pre(self, session, rec, t):
         self._resolve_pause(session, t)
@@ -242,27 +263,35 @@ class Analysis:
             session.edit_open = True
             session.ep_edit = True
 
-        added, removed = rec.get("add") or 0, rec.get("del") or 0
-        if added or removed:
-            self.lines_added += added
-            self.lines_removed += removed
-            if session.last_stop is not None:
-                pause = (t - session.last_stop) / 1000.0
-                if 0 < pause <= config.MAX_REVIEW_PAUSE_S:
-                    self.pause_per_line.add(pause / max(added + removed, 1))
+        self._count_lines(session, rec)
 
         verifying = kind in VERIFY_KINDS
         if verifying:
             session.ep_verify = True
             if session.first_verify is None:
+                # From the start of this stretch of work, not of the session:
+                # a resumed session can span days, which once produced a
+                # "time to first test" of 46 hours.
                 session.first_verify = t
-                self.time_to_first_verify.add((t - session.start) / 1000.0)
+                self.time_to_first_verify.add((t - session.ep_start) / 1000.0)
             if session.edit_open:
                 self.verify_before_continue.add(True)
                 session.edit_open = False
         elif group == "write" and session.edit_open and session.writes > 1:
             # A second edit arrived with no verification between the two.
             self.verify_before_continue.add(False)
+
+    def _count_lines(self, session, rec):
+        added, removed = rec.get("add") or 0, rec.get("del") or 0
+        if added or removed:
+            self.lines_added += added
+            self.lines_removed += removed
+            session.turn_lines += added + removed
+
+    def _on_edit(self, session, rec, t):
+        # Cursor's afterFileEdit, which carries the edit list. Its postToolUse
+        # for the same edit counts the step; this counts the lines.
+        self._count_lines(session, rec)
 
     def _on_note(self, session, rec, t):
         session.note_t = t
@@ -275,6 +304,18 @@ class Analysis:
         # ran, so whatever permission it needed had been given. Without this,
         # a call that was approved and then failed never reached PostToolUse
         # (which fires only on success) and was counted as refused.
+        #
+        # The exception is a failure that IS the refusal: Cursor can report
+        # a call the person rejected as a failure of type permission_denied.
+        # That call never ran, so it is a decline, not an error.
+        why = (rec.get("why") or "").lower()
+        if "denied" in why or "reject" in why:
+            call = self._find_call(session, rec)
+            if call is not None:
+                session.calls.remove(call)
+                if call["asked"] is not None:
+                    self._decide(call, DECLINED, t)
+            return
         self._run_call(session, rec, t)
         self.exit_ok.add(False)
         self.tool_errors.add(True)
@@ -314,6 +355,8 @@ class Analysis:
         self._close_turn(session, t,
                          INTERRUPTED if status == "aborted" else DECLINED)
         session.last_stop = t
+        session.stop_lines = session.turn_lines
+        session.turn_lines = 0
         if session.turn_start is not None:
             length = (t - session.turn_start) / 1000.0
             if 0 < length <= 6 * 3600:
@@ -327,7 +370,7 @@ class Analysis:
         self._close_turn(session, t, DECLINED)
         self.end_reason.add(rec.get("why") or "unknown")
         self._close_episode(session, t)
-        session.ep_start, session.ep_edit, session.ep_verify = t, False, False
+        self._new_episode(session, t)
 
     # ── shared derivations ───────────────────────────────────────────────────
 
@@ -338,7 +381,13 @@ class Analysis:
             if 0 < pause <= config.MAX_REVIEW_PAUSE_S:
                 self.pause_after_stop.add(pause)
                 self.glance.add(pause < config.GLANCE_S)
+                # The pause after a turn that changed code, per changed line.
+                # It used to be taken at the moment of the edit, by which time
+                # the pause had always been consumed, so it was never filled.
+                if session.stop_lines:
+                    self.pause_per_line.add(pause / session.stop_lines)
             session.last_stop = None
+            session.stop_lines = 0
         if session.note_t is not None:
             waited = (t - session.note_t) / 1000.0
             if 0 < waited <= config.MAX_REVIEW_PAUSE_S:
@@ -451,7 +500,11 @@ def _metric(key, title, question, value, unit, n=None, note=None):
 
 
 def _stat(key, title, question, stats, unit, note=None):
-    return _metric(key, title, question, stats.mean, unit, stats.n, note)
+    """A timing, as its median, with the mean and 90th percentile beside it."""
+    item = _metric(key, title, question, stats.median, unit, stats.n, note)
+    item["mean"] = stats.mean
+    item["p90"] = stats.quantile(0.9)
+    return item
 
 
 def _ratio(key, title, question, ratio, note=None):
@@ -494,7 +547,7 @@ def categories(a):
                       "How long did the tool sit idle waiting for an answer?",
                       a.human_wait, "seconds"),
                 _stat("time_to_first_verify", "Time to first verification",
-                      "From the start of a session to the first test or check?",
+                      "From the start of a stretch of work to its first test or check?",
                       a.time_to_first_verify, "seconds"),
                 _stat("turn_duration", "Turn duration",
                       "From submitting a request to the tool finishing?",
@@ -584,7 +637,9 @@ def categories(a):
                        a.compact_kind),
                 _tally("session_start_kind", "Session start kind",
                        "Were sessions fresh starts or continuations?",
-                       a.start_kind),
+                       a.start_kind,
+                       "Cursor does not report how a session began, so its "
+                       "sessions are not in this count."),
                 _tally("session_end_reason", "Session end reason",
                        "How did sessions close?", a.end_reason),
                 _metric("settings_changed", "Settings changes",
