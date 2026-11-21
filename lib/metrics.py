@@ -165,7 +165,10 @@ class Analysis:
     # ── event handlers ───────────────────────────────────────────────────────
 
     def _on_ss(self, session, rec, t):
-        self.start_kind.add(rec.get("src") or "unknown")
+        # `start` is how the session began (startup, resume, compact...);
+        # `src` is which tool sent it. Tallying `src` here reported the tool
+        # name as if it were the start kind.
+        self.start_kind.add(rec.get("start") or "unknown")
         self.has_instructions.add(bool(rec.get("instr")))
         if rec.get("model"):
             self.model_mix.add(rec["model"])
@@ -199,7 +202,11 @@ class Analysis:
             parts = tool.split("__")
             if len(parts) > 1:
                 self.mcp_servers.add(parts[1][:40])
-        if rec.get("sub"):
+        if group == "delegate":
+            # Count the hand-offs themselves. `sub` is not a usable signal:
+            # Claude Code also stamps every call made *inside* a subagent
+            # with the agent's type, so counting it counted the subagent's
+            # own reads and commands (434 against 6 real delegations).
             self.subagent_calls += 1
 
         ok = rec.get("ok")

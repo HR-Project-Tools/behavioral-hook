@@ -245,7 +245,11 @@ def main(argv=None):
     args = _Args(name=None, yes=False)
     while argv:
         token = argv.pop(0)
-        if token == "--name" and argv:
+        if token.startswith("--name="):
+            # Both spellings are common; refusing `--name=ali` sent people
+            # back to the guide for no reason.
+            args.name = token[len("--name="):]
+        elif token == "--name" and argv:
             args.name = argv.pop(0)
         elif token == "--yes":
             args.yes = True

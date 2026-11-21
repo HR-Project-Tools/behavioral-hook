@@ -879,6 +879,62 @@ def test_claude_permission_events(home):
           a.interrupt_capable and a.interrupts == 1, a.interrupts)
 
 
+def test_session_and_delegation_counts(home):
+    """Start kind and subagent hand-offs are counted from the right fields."""
+    print("\nSession start kind and subagent delegation are counted correctly")
+    from lib.metrics import Analysis
+
+    payloads = [
+        ("SessionStart", {"source": "startup"}),
+        ("SessionStart", {"source": "resume"}),
+        ("SessionStart", {"source": "compact"}),
+        # One real hand-off, as the main agent sees it ...
+        ("PostToolUse", {"tool_name": "Agent", "tool_use_id": "toolu_D",
+                         "tool_input": {"subagent_type": "general-purpose"}}),
+        # ... and three calls the subagent makes itself, which Claude Code
+        # stamps with the agent's type.
+        ("PostToolUse", {"tool_name": "Read", "agent_type": "general-purpose",
+                         "tool_input": {"file_path": "/p/a.py"}}),
+        ("PostToolUse", {"tool_name": "Read", "agent_type": "general-purpose",
+                         "tool_input": {"file_path": "/p/b.py"}}),
+        ("PostToolUse", {"tool_name": "Bash", "agent_type": "general-purpose",
+                         "tool_input": {"command": "ls"}}),
+    ]
+    a = Analysis()
+    for i, (event, extra) in enumerate(payloads):
+        payload = dict({"hook_event_name": event, "session_id": "d%d" % (i // 3),
+                        "cwd": "/p"}, **extra)
+        record = hook.build_record(event, payload, "claude")
+        record["t"] = 1000 * (i + 1)
+        a.feed(record)
+    a.finish()
+    kinds = dict(a.start_kind)
+    check("start kind is how the session began, not which tool sent it",
+          kinds == {"startup": 1, "resume": 1, "compact": 1}, kinds)
+    check("delegation counts hand-offs, not the subagent's own calls",
+          a.subagent_calls == 1, a.subagent_calls)
+
+
+def test_cli_name_spellings():
+    """`--name ali` and `--name=ali` both reach the report command."""
+    print("\nThe report name is accepted in both spellings")
+    from lib import cli
+
+    seen = []
+    original = cli.COMMANDS["report"]
+    cli.COMMANDS["report"] = (lambda args: seen.append(args.name) or 0,
+                              original[1])
+    try:
+        first = cli.main(["report", "--name", "ali-rezaei"])
+        second = cli.main(["report", "--name=ali-rezaei"])
+    finally:
+        cli.COMMANDS["report"] = original
+    check("--name ali-rezaei is accepted", first == 0 and seen[:1] == ["ali-rezaei"],
+          (first, seen))
+    check("--name=ali-rezaei is accepted", second == 0 and seen[1:] == ["ali-rezaei"],
+          (second, seen))
+
+
 def test_no_network_or_exec():
     """Read the syntax tree, not the prose.
 
@@ -940,6 +996,8 @@ def main():
         test_permission_decisions()
         test_permission_request_is_attributable(home)
         test_claude_permission_events(home)
+        test_session_and_delegation_counts(home)
+        test_cli_name_spellings()
         test_no_network_or_exec()
         test_nothing_untranslated()
     finally:
